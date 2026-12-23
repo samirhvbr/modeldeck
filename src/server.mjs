@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { setImmediate as yieldToServeLoop } from 'node:timers/promises';
 import { isSea } from 'node:sea';
 import { fileURLToPath } from 'node:url';
 import packageMetadata from '../package.json' with { type: 'json' };
@@ -9,7 +10,7 @@ import { scopeFindings } from './diagnostician.mjs';
 import { ModelDeckService } from './service.mjs';
 import { readLaneRuns, tagSessionsWithLaneRuns } from './lane-manifest.mjs';
 import { resolveMutationToken } from './token.mjs';
-import { parseOtlpLogs, parseOtlpMetrics } from './otel-ingest.mjs';
+import { OTEL_INGEST_BATCH_SIZE, parseOtlpLogs, parseOtlpMetrics } from './otel-ingest.mjs';
 import { usageEstimateReport } from './usage-estimate.mjs';
 import {
   activityBreakdownReport, attributionReport, costReport, exhaustionForecastReport,
@@ -22,6 +23,7 @@ import { resetCalendarReport } from './capacity.mjs';
 import {
   HOST, PORT, DB_PATH, DATA_DIR, DAEMON_ERROR_LOG_PATH, PROJECTS_ROOT, CLAUDE_PATH, CLAUDE_PROFILES_DIR, CLAUDE_ACTIVE_LINK,
   CLAUDE_SHELL_ENV_FILE, CLAUDE_STATUSLINE_DIR, CODEX_PATH, CODEX_ACTIVE_LINK, CODEX_PROFILES_DIR,
+  LEGACY_CODEX_PROFILES_DIR,
   GROK_SESSIONS_DIR,
   CLIPROXY_AUTH_DIR, CLIPROXY_BIN, CLIPROXY_BASE_URL, CLIPROXY_CONFIG_DIR,
   CLIPROXY_MANAGEMENT_KEY_PATH, LANE_MANIFEST_PATH, LAUNCHCTL_PATH, ZSHENV_PATH,
@@ -46,6 +48,13 @@ const GIT_COMMIT = typeof __MODELDECK_GIT_COMMIT__ === 'string' && __MODELDECK_G
 
 const EXPOSED_ERROR_CODES = new Set([
   'active-link-blocked',
+  'not-managed',
+  'manage-required',
+  'management-in-progress',
+  'claude-unmanage-unavailable',
+  'profile-exists',
+  'proxy-role-remote',
+  'proxy-role-host',
   'claude-activation-operation-timeout',
   'claude-activation-operation-still-running',
   'claude-activation-queue-timeout',
@@ -125,6 +134,13 @@ function otlpJsonOnly(req) {
   throw error;
 }
 
+async function ingestOtelBatches(records, insert, yieldLoop) {
+  for (let offset = 0; offset < records.length; offset += OTEL_INGEST_BATCH_SIZE) {
+    insert(records.slice(offset, offset + OTEL_INGEST_BATCH_SIZE));
+    await yieldLoop();
+  }
+}
+
 export function createApp({
   store, service, host = HOST, port = PORT, mutationToken,
   // Issue #347: read-only lane manifest used to tag sessions with an issue.
@@ -141,6 +157,7 @@ export function createApp({
     codexPath: CODEX_PATH,
     codexActiveLink: CODEX_ACTIVE_LINK,
     codexProfilesDir: CODEX_PROFILES_DIR,
+    codexLegacyProfilesDir: LEGACY_CODEX_PROFILES_DIR,
     grokSessionsDir: GROK_SESSIONS_DIR,
     cliproxyAuthDir: CLIPROXY_AUTH_DIR,
     cliproxyConfigDir: CLIPROXY_CONFIG_DIR,
@@ -159,9 +176,12 @@ export function createApp({
     demoFixtures: process.env.MODELDECK_DEMO_FIXTURES === '1',
   });
   const { token: sessionToken, source: tokenSource } = resolveMutationToken({ token: mutationToken });
+  let startup = Promise.resolve();
 
   const server = http.createServer(async (req, res) => {
+    let migrationReader = false;
     try {
+      await startup;
       const actualPort = server.address()?.port || port;
       // Loopback-only is the supported deployment: the peer address is
       // kernel-provided, so this holds even if MODELDECK_HOST binds wider
@@ -169,6 +189,17 @@ export function createApp({
       if (!loopbackPeer(req)) return json(res, 403, { error: 'loopback connections only' });
       if (!hostAllowed(req, actualPort)) return json(res, 403, { error: 'unexpected host header' });
       const url = new URL(req.url, `http://${host}:${actualPort}`);
+      const migrationRequest = req.method === 'POST' && url.pathname === '/api/codex-profiles/migrate';
+      if (!migrationRequest && url.pathname !== '/api/health') {
+        // Readers and mutations see either the original or the published
+        // profile tree. An on-demand request joins the attempt in its route.
+        while (ownedService.codexProfilesMigrationPromise) await ownedService.codexProfilesMigrationPromise;
+        ownedService.codexProfilesMigrationReaders = (ownedService.codexProfilesMigrationReaders || 0) + 1;
+        migrationReader = true;
+      }
+      if (ownedService.codexProfilesMigrationBlocked && url.pathname !== '/api/health') {
+        return json(res, 503, { error: ownedService.codexProfilesMigrationWarning });
+      }
       const otlpKind = req.method === 'POST' && url.pathname === '/otlp/v1/metrics'
         ? 'metrics'
         : req.method === 'POST' && url.pathname === '/otlp/v1/logs'
@@ -180,14 +211,15 @@ export function createApp({
         // by default plus confined by the global loopback peer check above.
         if (!ownedStore.getSettings().otelReceiverEnabled) return json(res, 404, { error: 'not found' });
         otlpJsonOnly(req);
+        const yieldLoop = ownedService.yieldToServeLoop || yieldToServeLoop;
         const parsed = otlpKind === 'metrics'
-          ? parseOtlpMetrics(await body(req))
-          : parseOtlpLogs(await body(req));
-        ownedStore.ingestOtelQuarantine(parsed.quarantine);
+          ? await parseOtlpMetrics(await body(req), { yieldToServeLoop: yieldLoop })
+          : await parseOtlpLogs(await body(req), { yieldToServeLoop: yieldLoop });
+        await ingestOtelBatches(parsed.quarantine, (records) => ownedStore.ingestOtelQuarantine(records), yieldLoop);
         if (otlpKind === 'metrics') {
-          ownedStore.ingestOtelMetrics(parsed.records);
+          await ingestOtelBatches(parsed.records, (records) => ownedStore.ingestOtelMetrics(records), yieldLoop);
         } else {
-          ownedStore.ingestOtelEvents(parsed.records);
+          await ingestOtelBatches(parsed.records, (records) => ownedStore.ingestOtelEvents(records), yieldLoop);
         }
         const rejectedKey = otlpKind === 'metrics' ? 'rejectedDataPoints' : 'rejectedLogRecords';
         // Keep the response valid OTLP/JSON: int64 fields are JSON strings,
@@ -204,7 +236,16 @@ export function createApp({
         });
       }
       if (req.method === 'GET' && url.pathname === '/api/health') {
-        return json(res, 200, { ok: true, name: 'ModelDeck', version: VERSION, MDGitCommit: GIT_COMMIT, tokenSource, projectsRoot: ownedService.projectsRoot });
+        return json(res, 200, {
+          ok: true, name: 'ModelDeck', version: VERSION, MDGitCommit: GIT_COMMIT, tokenSource, projectsRoot: ownedService.projectsRoot,
+          ...(ownedService.codexProfilesMigrationWarning ? { warning: ownedService.codexProfilesMigrationWarning } : {}),
+        });
+      }
+      if (req.method === 'POST' && url.pathname === '/api/codex-profiles/migrate') {
+        const result = await ownedService.migrateCodexProfilesDir();
+        return json(res, 200, result.migrated ? { status: 'moved' }
+          : result.warning ? { status: 'deferred', holders: result.holders || [] }
+            : { status: 'not-needed' });
       }
       if (req.method === 'GET' && url.pathname === '/api/state') return json(res, 200, await ownedService.state());
       if (req.method === 'GET' && url.pathname === '/api/config-lint') {
@@ -225,6 +266,10 @@ export function createApp({
       // cannot resurrect a rotated key. Inherits the mutation-token gate above.
       if (req.method === 'POST' && url.pathname === '/api/client-keys/report') {
         return json(res, 200, { clientKeys: ownedService.reportClientKeys(await body(req)) });
+      }
+      if (url.pathname === '/api/pool-client-keys' && (req.method === 'GET' || req.method === 'POST')) {
+        return json(res, 200, req.method === 'POST'
+          ? ownedService.updatePoolClientKeys(await body(req)) : { keys: ownedService.listPoolClientKeys() });
       }
       // Issue #359: every usage-analytics API route shares the dashboard's
       // kill-switch boundary. Prefix gating keeps future /api/usage/* routes
@@ -420,7 +465,7 @@ export function createApp({
       if (req.method === 'GET' && url.pathname === '/api/settings') return json(res, 200, ownedStore.getSettings());
       if (req.method === 'PUT' && url.pathname === '/api/settings') {
         const previous = ownedStore.getSettings();
-        const settings = ownedStore.saveSettings(await body(req));
+        const settings = await ownedService.updateSettings(await body(req));
         try {
           await ownedService.applySharedScopeSettings(previous, settings);
         } catch (error) {
@@ -436,14 +481,19 @@ export function createApp({
                 : previous.sharedUserScopeEnabled,
             // A failed combined update must never arm/disarm a destructive
             // queue consumer later than the response implies. Roll this one
-            // handoff flag back even though ordinary validated fields remain.
+            // handoff flag and pool role back even though ordinary validated
+            // fields remain.
             usageQueueConsumerEnabled: previous.usageQueueConsumerEnabled,
+            proxyRole: previous.proxyRole,
+            poolHubUrl: previous.poolHubUrl,
           });
+          ownedService.reschedulePoolHub?.(restored);
           await ownedService.rescheduleUsageQueueConsumer?.(restored);
           await ownedService.rescheduleWarehouseIngest?.(ownedStore.getSettings());
           throw error;
         }
         const current = ownedStore.getSettings();
+        ownedService.reschedulePoolHub?.(current);
         ownedService.rescheduleAutoRefresh(current);
         await ownedService.rescheduleUsageQueueConsumer?.(current);
         await ownedService.rescheduleWarehouseIngest?.(current);
@@ -473,8 +523,11 @@ export function createApp({
       }
       if (req.method === 'POST' && url.pathname === '/api/accounts') {
         const input = await body(req);
-        const account = await ownedService.saveAccount(input);
-        return json(res, 201, { account: ownedService.accountForPublicResponse(account) });
+        const { profileNote, ...account } = await ownedService.saveAccount(input);
+        return json(res, 201, {
+          account: ownedService.accountForPublicResponse(account),
+          ...(profileNote ? { profileNote } : {}),
+        });
       }
       const defaultMatch = url.pathname.match(/^\/api\/accounts\/([^/]+)\/default$/);
       if (req.method === 'POST' && defaultMatch) {
@@ -497,7 +550,7 @@ export function createApp({
       if (req.method === 'GET' && loginMatch) {
         const account = ownedStore.getAccount(decodeURIComponent(loginMatch[1]));
         if (!account) return json(res, 404, { error: 'account not found' });
-        const spec = await ownedService.loginSpec(account.id);
+        const spec = await ownedService.loginSpec(account.id, { headless: url.searchParams.get('headless') === '1' });
         return json(res, 200, {
           provider: spec.provider,
           account: ownedService.accountForPublicResponse(spec.account),
@@ -656,6 +709,7 @@ export function createApp({
         return json(res, 200, { project: ownedStore.mapProject(decodeURIComponent(projectMatch[1]), await body(req)) });
       }
       if (req.method === 'POST' && url.pathname === '/api/refresh') return json(res, 200, await ownedService.refreshAll());
+      if (req.method === 'POST' && url.pathname === '/api/deck/opened') return json(res, 200, await ownedService.deckOpened());
       if (req.method === 'GET' && url.pathname === '/api/launch') {
         const spec = await ownedService.launchSpec(url.searchParams.get('provider'), url.searchParams.get('project') || process.cwd());
         return json(res, 200, {
@@ -671,7 +725,10 @@ export function createApp({
       json(res, error.statusCode || 400, {
         error: error.message,
         ...(EXPOSED_ERROR_CODES.has(error.code) ? { code: error.code } : {}),
+        ...(error.code === 'profile-exists' ? { profile: error.profile } : {}),
       });
+    } finally {
+      if (migrationReader) ownedService.codexProfilesMigrationReaders -= 1;
     }
   });
 
@@ -683,22 +740,29 @@ export function createApp({
     tokenSource,
     listen(callback) {
       return server.listen(port, host, () => {
-        // Retention is daemon maintenance, not provider polling: start it even
-        // when auto-refresh is disabled or the daemon serves demo fixtures.
-        ownedService.startUsageSnapshotRetention?.();
-        ownedService.startUsageQueueConsumer?.();
-        void ownedService.startConfigLint?.()?.catch((error) => {
-          console.error(`[modeldeck] config lint startup failed: ${error?.message || error}`);
+        // Finish filesystem/store migration before any reader, writer, or
+        // provider poll can observe a half-moved profile. HTTP waits too.
+        startup = Promise.resolve(ownedService.migrateCodexProfilesDir?.()).then(() => {
+          if (ownedService.codexProfilesMigrationBlocked) { callback?.(); return; }
+          // Retention is daemon maintenance, not provider polling: start it even
+          // when auto-refresh is disabled or the daemon serves demo fixtures.
+          ownedService.startUsageSnapshotRetention?.();
+          ownedService.startUsageQueueConsumer?.();
+          void ownedService.startConfigLint?.()?.catch((error) => {
+            console.error(`[modeldeck] config lint startup failed: ${error?.message || error}`);
+          });
+          void ownedService.startWarehouseIngest?.()?.catch((error) => {
+            console.error(`[modeldeck] warehouse ingest startup failed: ${error?.message || error}`);
+          });
+          ownedService.startAutoRefresh();
+          callback?.();
         });
-        void ownedService.startWarehouseIngest?.()?.catch((error) => {
-          console.error(`[modeldeck] warehouse ingest startup failed: ${error?.message || error}`);
-        });
-        ownedService.startAutoRefresh();
-        callback?.();
       });
     },
     async close() {
+      await startup;
       await Promise.all([
+        ownedService.stopCodexProfilesMigration?.() || Promise.resolve(),
         ownedService.stopAutoRefresh(),
         ownedService.stopUsageSnapshotRetention?.() || Promise.resolve(),
         ownedService.stopUsageQueueConsumer?.() || Promise.resolve(),

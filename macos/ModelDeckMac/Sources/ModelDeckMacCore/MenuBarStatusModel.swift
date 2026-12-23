@@ -23,17 +23,25 @@ public protocol UsageRefreshing: Sendable {
 
 extension DaemonClient: UsageRefreshing {}
 
-/// Issue #503: seam for the daemon's exhaustion forecast
-/// (`GET /api/usage/exhaustion-forecast`, issue #497). `DaemonClient`
-/// conforms; tests stub it. Optional at the model's boundary, so a daemon
-/// without the endpoint simply leaves deck rows with no dry time.
-public protocol ExhaustionForecastProviding: Sendable {
-    func usageExhaustionForecast() async throws -> ExhaustionForecast
+/// Issue #873: `POST /api/deck/opened`. The usage page reads Google's limits
+/// only when a person opens the deck, so polling never sends this.
+public protocol DeckOpenReporting: Sendable {
+    func reportDeckOpened() async throws -> Bool
 }
 
-extension DaemonClient: ExhaustionForecastProviding {
-    public func usageExhaustionForecast() async throws -> ExhaustionForecast {
-        try await exhaustionForecast()
+extension DaemonClient: DeckOpenReporting {}
+
+/// Issue #660: the short liveness probe (`GET /api/health`, 5 s) a refresh
+/// runs after a data read times out, to tell a slow daemon from a dead one.
+/// `DaemonClient` conforms; tests stub it. Optional at the model's boundary:
+/// without a probe every timeout still reads as unreachable.
+public protocol DaemonHealthProbing: Sendable {
+    func probeHealth() async throws
+}
+
+extension DaemonClient: DaemonHealthProbing {
+    public func probeHealth() async throws {
+        _ = try await health()
     }
 }
 
@@ -61,7 +69,21 @@ public final class MenuBarStatusModel: ObservableObject {
     public enum ConnectionStatus: Equatable, Sendable {
         case unknown
         case connected
+        /// Issue #660: the daemon answers `/api/health` but a data read timed
+        /// out. The deck keeps showing its last state; nothing is down.
+        case busy(since: Date)
         case unreachable(String)
+
+        /// True whenever the daemon answered this refresh — connected, or
+        /// alive-but-slow. Surfaces that only care "is the daemon up" (the
+        /// dashboard window, the footer's Add Subscription) key on this so
+        /// `.busy` is never rendered like down.
+        public var daemonAnswered: Bool {
+            switch self {
+            case .connected, .busy: return true
+            case .unknown, .unreachable: return false
+            }
+        }
     }
 
     @Published public private(set) var connection: ConnectionStatus = .unknown
@@ -75,12 +97,6 @@ public final class MenuBarStatusModel: ObservableObject {
     /// Full daemon state for the popover deck; nil before the first
     /// successful load or when no state provider was supplied.
     @Published public private(set) var deckState: DeckState?
-    /// Issue #503: the daemon's exhaustion forecast, refreshed with the deck
-    /// state. Nil whenever no forecast provider was supplied, the daemon
-    /// doesn't serve the endpoint, or the last read failed — and nil means
-    /// deck rows show no dry time at all, never a placeholder guess.
-    @Published public private(set) var exhaustionForecast: ExhaustionForecast?
-
     public var thresholds: UsageThresholds {
         didSet { recomputeIconState() }
     }
@@ -115,12 +131,14 @@ public final class MenuBarStatusModel: ObservableObject {
         didSet { recomputeIconState() }
     }
 
-    /// Issue #297: the deck's #254 general-weekly focus toggle, mirrored in
-    /// from `DeckPopoverModel` (it is an app-local popover preference, not a
-    /// daemon setting, so it never arrives through the settings document
-    /// like the pin and quiet mode do). The health-mode dot must evaluate
-    /// the same pool as the popover chip (issue #258: the toggle, Claude
-    /// only inside the engine) — otherwise dot and chip can disagree.
+    /// Issue #297: the deck's health basis (`DeckPopoverModel
+    /// .healthUsesGeneralWeekly`: the #254 focus toggle or, since #746, any
+    /// lead window but the model window), mirrored in from the popover
+    /// model (an app-local preference, not a daemon setting, so it never
+    /// arrives through the settings document like the pin and quiet mode
+    /// do). The health-mode dot must evaluate the same pool as the popover
+    /// chip (issue #258, Claude only inside the engine) — otherwise dot and
+    /// chip can disagree.
     /// Display-only like every mode input here: `worstRemaining` and
     /// `onStateUpdate` are untouched.
     @Published public var focusGeneralWeekly: Bool = false {
@@ -249,7 +267,7 @@ public final class MenuBarStatusModel: ObservableObject {
 
     /// True once any state has landed (refresh success or `apply`); gates
     /// the `.loading` placeholder (issue #58).
-    private var hasLoadedOnce = false
+    public private(set) var hasLoadedOnce = false
 
     private func recomputeIconState() {
         // Issue #229: "None — icon only" hides the number entirely —
@@ -427,9 +445,10 @@ public final class MenuBarStatusModel: ObservableObject {
     /// Issue #72: the manual-Refresh provider poll; nil keeps every refresh
     /// a cheap cached read (pre-#72 behavior).
     private let usageRefresher: (any UsageRefreshing)?
-    /// Issue #503: nil keeps every refresh forecast-free (previews/tests and
-    /// pre-#497 daemons).
-    private let forecastProvider: (any ExhaustionForecastProviding)?
+    private let deckOpenReporter: (any DeckOpenReporting)?
+    private let openFollowUpDelays: [TimeInterval]
+    /// Issue #660: nil makes every timeout read as unreachable (pre-#660).
+    private let healthProbe: (any DaemonHealthProbing)?
     private let clock: @Sendable () -> Date
     private var autoRefreshTask: Task<Void, Never>?
 
@@ -437,7 +456,10 @@ public final class MenuBarStatusModel: ObservableObject {
         evaluator: any UsageEvaluating,
         stateProvider: (any DeckStateProviding)? = nil,
         usageRefresher: (any UsageRefreshing)? = nil,
-        forecastProvider: (any ExhaustionForecastProviding)? = nil,
+        deckOpenReporter: (any DeckOpenReporting)? = nil,
+        // Google's program usually takes 4 seconds and is stopped at 30.
+        openFollowUpDelays: [TimeInterval] = [8, 30],
+        healthProbe: (any DaemonHealthProbing)? = nil,
         thresholds: UsageThresholds = .default,
         clock: @escaping @Sendable () -> Date = { Date() },
         // Issue #260: nil keeps the pre-#260 in-memory window (tests).
@@ -446,7 +468,9 @@ public final class MenuBarStatusModel: ObservableObject {
         self.evaluator = evaluator
         self.stateProvider = stateProvider
         self.usageRefresher = usageRefresher
-        self.forecastProvider = forecastProvider
+        self.deckOpenReporter = deckOpenReporter
+        self.openFollowUpDelays = openFollowUpDelays
+        self.healthProbe = healthProbe
         self.thresholds = thresholds
         self.clock = clock
         self.burnWindowStore = burnWindowStore
@@ -472,6 +496,28 @@ public final class MenuBarStatusModel: ObservableObject {
         isRefreshing = true
         defer { isRefreshing = false }
         await loadState()
+    }
+
+    /// Issue #873: the deck was opened. Shows the cached state at once, says so
+    /// to the daemon, reads what the daemon just fetched, and reads again if a
+    /// new reading is still on its way.
+    public func deckOpened() async {
+        await refresh()
+        guard let deckOpenReporter, let refreshing = try? await deckOpenReporter.reportDeckOpened() else { return }
+        await refreshAfterCurrent()
+        for delay in refreshing ? openFollowUpDelays : [] {
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            await refreshAfterCurrent()
+        }
+    }
+
+    /// A read already in flight may have left before the news, so it is waited
+    /// out and never counted as this one.
+    private func refreshAfterCurrent() async {
+        while isRefreshing, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        await refresh()
     }
 
     /// Issue #72: the manual Refresh button's path. The plain `refresh()`
@@ -525,8 +571,6 @@ public final class MenuBarStatusModel: ObservableObject {
                 worst = try await evaluator.evaluateWorstRemaining()
             }
             guard generation == stateGeneration else { return }
-            await loadExhaustionForecast(generation: generation)
-            guard generation == stateGeneration else { return }
             worstRemaining = worst
             hasLoadedOnce = true
             recomputeIconState()
@@ -537,29 +581,66 @@ public final class MenuBarStatusModel: ObservableObject {
         } catch {
             guard generation == stateGeneration else { return }
             IconDebugLog.log("refresh FAILED: \(error)")
-            connection = .unreachable(error.localizedDescription)
+            let classified = await classifyFailure(error)
+            // The health probe suspended; a verified apply(deckState:) that
+            // landed meanwhile owns the connection now (CodeRabbit, #662).
+            guard generation == stateGeneration else { return }
+            connection = classified
         }
     }
 
-    /// Issue #503: the forecast read, folded into the same refresh as the
-    /// deck state. Deliberately never fatal to a refresh — a daemon without
-    /// the #497 endpoint, or a failed read, clears the forecast so rows fall
-    /// back to showing NOTHING rather than an aging estimate.
-    private func loadExhaustionForecast(generation: Int) async {
-        guard let forecastProvider else { return }
-        let loaded = try? await forecastProvider.usageExhaustionForecast()
-        guard generation == stateGeneration else { return }
-        if loaded == nil {
-            IconDebugLog.log("exhaustion forecast unavailable; rows show no dry time")
+    /// Issue #660: a timed-out data read is only "unreachable" if the short
+    /// health probe fails too; a daemon that still answers health is busy,
+    /// and the deck keeps its last state under a quiet line. Any other
+    /// transport error (refused, reset) is unreachable without a probe.
+    private func classifyFailure(_ error: Error) async -> ConnectionStatus {
+        guard (error as? URLError)?.code == .timedOut, let healthProbe else {
+            return .unreachable(error.localizedDescription)
         }
-        exhaustionForecast = loaded
+        do {
+            try await healthProbe.probeHealth()
+        } catch {
+            return .unreachable(error.localizedDescription)
+        }
+        if case .busy(let since) = connection { return .busy(since: since) }
+        return .busy(since: clock())
     }
 
-    /// Issue #503: what THIS row renders for time-to-dry, or nil for "no
-    /// forecast" — the popover's single seam, so both deck layouts show the
-    /// same estimate and the VoiceOver label speaks the same phrase.
-    public func exhaustionForecast(for row: DeckAccountRow) -> ExhaustionForecastPresentation? {
-        exhaustionForecast?.presentation(forAccountID: row.account.id, now: clock())
+    /// Issue #660: the deck header's one-line busy notice, plain words, nil
+    /// unless the connection is `.busy`. Ages the last SUCCESSFUL read, so
+    /// "showing data from 11 min ago" is literally how old the cards are.
+    ///
+    /// Issue #675: nil with no successful read behind it. There are no cards
+    /// to explain in that state, and `firstLoadPlaceholderText` is already
+    /// saying the service is busy where the cards would be — a bare "Daemon
+    /// busy" in the header would say it a second time, louder and vaguer.
+    public func busyStatusText(now: Date? = nil) -> String? {
+        guard case .busy = connection else { return nil }
+        guard let lastUpdatedAt else { return nil }
+        let age = DeckFreshness.ageText(observedAt: lastUpdatedAt, now: now ?? clock())
+        return "Daemon busy · showing data from \(age)"
+    }
+
+    /// Issue #675: what the deck shows where the cards go before any state
+    /// has arrived this launch. "Connecting to daemon…" is the TRUE unknown —
+    /// no probe has answered yet — and stops being the answer the moment
+    /// health answers: a daemon that is merely slow to hand over data (one
+    /// pruning a backlog right after an update) gets its own plain sentence
+    /// instead of wearing a dead daemon's string for six minutes (Tim, on
+    /// the 1.1.11 first start). `afterUpdate` is the setup model's
+    /// `didReregisterForUpdate` — the same launch re-registered the
+    /// background service for this app version, so the update is why.
+    public func firstLoadPlaceholderText(afterUpdate: Bool = false) -> String {
+        switch connection {
+        case .unknown:
+            return "Connecting to daemon…"
+        case .busy where !hasLoadedOnce:
+            return afterUpdate
+                ? "The background service is busy after the update. The deck will fill in shortly."
+                : "The background service is busy. The deck will fill in shortly."
+        case .busy, .connected, .unreachable:
+            return "No usage data yet."
+        }
     }
 
     /// Adopt a deck state fetched elsewhere (e.g. the Activate flow's
@@ -578,13 +659,17 @@ public final class MenuBarStatusModel: ObservableObject {
 
     /// Optional background auto-refresh against the local daemon (spec
     /// default 5 min; 0 or negative disables). Replaces any prior schedule.
-    public func startAutoRefresh(interval: TimeInterval) {
+    /// `interval` is the daemon's provider-polling cadence (0 while off),
+    /// which the freshness rules key on. `reloadEvery` (issue #852) is how often
+    /// this model re-reads the daemon's cached state; it defaults to `interval`.
+    public func startAutoRefresh(interval: TimeInterval, reloadEvery: TimeInterval? = nil) {
         stopAutoRefresh()
         autoRefreshInterval = max(interval, 0)
-        guard interval > 0 else { return }
+        let every = reloadEvery ?? interval
+        guard every > 0 else { return }
         autoRefreshTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: UInt64(every * 1_000_000_000))
                 guard !Task.isCancelled else { return }
                 await self?.refresh()
             }

@@ -128,12 +128,22 @@ struct ProxyReloginDerivationTests {
     }
 
     @Test func settledTextPrefersTheDaemonsOwnFailureSentence() {
-        #expect(ProxyRelogin.settledText(phase: .succeeded, detail: nil) == ProxyRelogin.succeededText)
-        #expect(ProxyRelogin.settledText(phase: .cancelled, detail: nil) == ProxyRelogin.cancelledText)
-        #expect(ProxyRelogin.settledText(phase: .failed, detail: "CLIProxyAPI could not finish the sign-in: bad state")
-            == "CLIProxyAPI could not finish the sign-in: bad state")
-        #expect(ProxyRelogin.settledText(phase: .failed, detail: nil) == ProxyRelogin.failedFallbackText)
-        #expect(ProxyRelogin.settledText(phase: .failed, detail: "") == ProxyRelogin.failedFallbackText)
+        // Issue #542: the settled sentences name the subscription they
+        // settled for; the daemon's own failure detail still wins outright.
+        #expect(ProxyRelogin.settledText(phase: .succeeded, detail: nil, label: "Studio", providerName: "Claude")
+            == ProxyRelogin.succeededText(label: "Studio", providerName: "Claude"))
+        #expect(ProxyRelogin.settledText(phase: .cancelled, detail: nil, label: "Studio", providerName: "Claude")
+            == "Sign-in for Studio (Claude) stopped. Nothing changed.")
+        #expect(ProxyRelogin.settledText(
+            phase: .failed,
+            detail: "CLIProxyAPI could not finish the sign-in: bad state",
+            label: "Studio",
+            providerName: "Claude"
+        ) == "Studio (Claude): CLIProxyAPI could not finish the sign-in: bad state")
+        #expect(ProxyRelogin.settledText(phase: .failed, detail: nil, label: "Studio", providerName: "Claude")
+            == "Studio (Claude): \(ProxyRelogin.failedFallbackText)")
+        #expect(ProxyRelogin.settledText(phase: .failed, detail: "", label: "Studio", providerName: "Claude")
+            == "Studio (Claude): \(ProxyRelogin.failedFallbackText)")
     }
 
     @Test func theConfirmationDisclosesBothSurprises() {
@@ -173,7 +183,7 @@ struct ProxyReloginFlowTests {
         #expect(browser.opened.map(\.absoluteString) == ["https://provider.invalid/authorize?code_challenge=x"])
         #expect(manager.startedIDs == [broken.id])
         #expect(model.phase(for: broken.id) == nil)
-        #expect(model.notes[broken.id] == ProxyRelogin.succeededText)
+        #expect(model.notes[broken.id] == ProxyRelogin.succeededText(label: broken.label, providerName: "Claude"))
         #expect(model.errors[broken.id] == nil)
     }
 
@@ -213,7 +223,10 @@ struct ProxyReloginFlowTests {
         await model.tasks[broken.id]?.value
 
         #expect(model.phase(for: broken.id) == nil)
-        #expect(model.errors[broken.id] == "CLIProxyAPI could not finish the sign-in: unknown or expired state")
+        // Issue #542: the sentence names its subscription and then gets out of
+        // the way — the daemon's own reason survives verbatim after the target.
+        #expect(model.errors[broken.id]
+            == "Studio (Claude): CLIProxyAPI could not finish the sign-in: unknown or expired state")
         #expect(model.notes[broken.id] == nil)
     }
 
@@ -288,10 +301,11 @@ struct ProxyReloginFlowTests {
 
         model.begin(account: broken)
         while model.phase(for: broken.id) != .awaitingBrowser { await Task.yield() }
-        model.cancel(accountID: broken.id)
+        model.cancel(account: broken)
 
         #expect(model.phase(for: broken.id) == nil)
-        #expect(model.notes[broken.id] == ProxyRelogin.cancelledText)
+        #expect(model.notes[broken.id]
+            == ProxyRelogin.cancelledText(label: broken.label, providerName: "Claude"))
         while manager.cancelledIDs.isEmpty { await Task.yield() }
         #expect(manager.cancelledIDs == [broken.id])
     }
@@ -309,8 +323,9 @@ struct ProxyReloginFlowTests {
 
         model.begin(account: broken)
         while model.phase(for: broken.id) != .awaitingBrowser { await Task.yield() }
-        model.cancel(accountID: broken.id)
-        #expect(model.notes[broken.id] == ProxyRelogin.cancelledText)
+        model.cancel(account: broken)
+        #expect(model.notes[broken.id]
+            == ProxyRelogin.cancelledText(label: broken.label, providerName: "Claude"))
 
         // TWO queued answers: cancel() does not synchronize with the
         // abandoned task, so a stale poll already in flight can consume one
@@ -326,7 +341,7 @@ struct ProxyReloginFlowTests {
         await model.tasks[broken.id]?.value
 
         // The second attempt's outcome stands, uncontaminated.
-        #expect(model.notes[broken.id] == ProxyRelogin.succeededText)
+        #expect(model.notes[broken.id] == ProxyRelogin.succeededText(label: broken.label, providerName: "Claude"))
         #expect(model.errors[broken.id] == nil)
     }
 
@@ -375,6 +390,54 @@ struct ProxyReloginFlowTests {
         #expect(model.notes[broken.id] == nil)
         #expect(model.errors[broken.id] == nil)
     }
+
+    // Issue #784: the daemon refuses repairs on a Mac that uses the pool on
+    // another machine. Its sentence is the reason, not a failure.
+    @Test func aRemoteRoleRefusalReadsAsTheDaemonsReasonNotAFailure() async {
+        let manager = ReloginStub(start: .failure(DaemonClientError.daemonCodedError(
+            message: ProxyRoleCopy.remoteReason,
+            code: ProxyRoleCopy.remoteRefusalCode,
+            status: 409
+        )))
+        let model = makeModel(manager: manager)
+        let broken = account(proxyCredential: "error")
+
+        model.begin(account: broken)
+        await model.tasks[broken.id]?.value
+
+        #expect(model.phase(for: broken.id) == nil)
+        #expect(model.errors[broken.id] == nil)
+        #expect(model.notes[broken.id] == ProxyRoleCopy.remoteReason)
+    }
+
+    // Issue #784: a repair already waiting on the browser when the role moves
+    // to remote. The daemon answers `idle` for it from then on, which would
+    // never settle; the attempt ends on the daemon's reason instead.
+    @Test func aRoleMovedToRemoteEndsAPollingRepair() async {
+        let manager = ReloginStub(
+            start: .success(ProxyReloginState(phase: "awaiting-browser", url: "https://provider.invalid/a")),
+            polls: [
+                ProxyReloginState(phase: "awaiting-browser"),
+                ProxyReloginState(
+                    phase: "idle",
+                    available: false,
+                    reason: ProxyRoleCopy.remoteReason,
+                    code: ProxyRoleCopy.remoteRefusalCode
+                ),
+                // Never reached: the poll stops on the remote answer.
+                ProxyReloginState(phase: "succeeded"),
+            ]
+        )
+        let model = makeModel(manager: manager)
+        let broken = account(proxyCredential: "error")
+
+        model.begin(account: broken)
+        await model.tasks[broken.id]?.value
+
+        #expect(model.phase(for: broken.id) == nil)
+        #expect(model.errors[broken.id] == nil)
+        #expect(model.notes[broken.id] == ProxyRoleCopy.remoteReason)
+    }
 }
 
 // MARK: - Presentation
@@ -404,6 +467,62 @@ struct ProxyReloginPresentationTests {
         #expect(presentation?.display == .action(prominent: false))
     }
 
+    @Test func aRestingMemberShowsLocalResetTimeWithoutPromotingSignIn() {
+        let model = makeModel(manager: ReloginStub())
+        let reset = Date(timeIntervalSince1970: 1_800_000_000)
+        let formatter = ISO8601DateFormatter()
+        for fractional in [false, true] {
+            formatter.formatOptions = fractional
+                ? [.withInternetDateTime, .withFractionalSeconds] : [.withInternetDateTime]
+            let resting = account(proxyCredential: "resting", proxyCredentialDetail: formatter.string(from: reset))
+            let expected = "Rate limited · back at \(DateFormatter.localizedString(from: reset, dateStyle: .none, timeStyle: .short))"
+            #expect(ProxyRelogin.credentialText(for: resting) == expected)
+            #expect(ProxyRelogin.credentialIsBroken(resting) == false)
+            let presentation = model.presentation(for: resting)
+            #expect(presentation?.credentialText == expected)
+            #expect(presentation?.credentialIsBroken == false)
+            #expect(presentation?.display == .quiet)
+            for repairedPending in [false, true] {
+                let alert = MemberBlackoutAlert(
+                    accountId: resting.id, provider: "claude", label: "Studio",
+                    consecutiveFailures: 3, statusCode: 429, repairedPending: repairedPending
+                )
+                let withStreak = model.presentation(for: resting, routedFailures: alert)
+                #expect(withStreak?.credentialText == expected)
+                #expect(withStreak?.credentialIsBroken == false)
+                #expect(withStreak?.display == .quiet)
+            }
+        }
+    }
+
+    @Test func aRestingMemberWithNoUsableResetTimeStaysQuiet() {
+        let model = makeModel(manager: ReloginStub())
+        for detail: String? in [nil, "", "not-an-instant"] {
+            let resting = account(proxyCredential: "resting", proxyCredentialDetail: detail)
+            let presentation = model.presentation(for: resting)
+            #expect(presentation?.credentialText == "Rate limited · resting")
+            #expect(presentation?.credentialIsBroken == false)
+            #expect(presentation?.display == .quiet)
+        }
+    }
+
+    @Test func aRestingDeckBannerUsesQuietCopyForDisplayAndVoiceOver() throws {
+        let package = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(
+            contentsOf: package.appendingPathComponent("Sources/ModelDeckMac/DeckPopoverView.swift"),
+            encoding: .utf8
+        )
+        #expect(source.contains("account.proxyCredential?.lowercased() == \"resting\""))
+        #expect(source.contains("? ProxyRelogin.credentialText(for: account) : nil"))
+        #expect(source.contains("let quiet = restingText != nil || repaired"))
+        #expect(source.contains("let visible = restingText.map { \"\\(alert.label): \\($0)\" }"))
+        #expect(source.contains("let message = restingText != nil ? visible : (repaired"))
+        #expect(source.contains("foregroundStyle(quiet ? Color.secondary : Color.red)"))
+        #expect(source.contains("if !quiet || relogin?.display.isRunning == true {"))
+        #expect(source.contains(".accessibilityLabel(\"Pool alert. \\(message)\")"))
+    }
+
     @Test func unavailableRendersItsReason() {
         let model = makeModel(manager: ReloginStub())
         let reason = "This CLIProxyAPI install has no management key yet."
@@ -426,10 +545,14 @@ struct ProxyReloginPresentationTests {
         model.begin(account: broken)
         while model.phase(for: broken.id) != .awaitingBrowser { await Task.yield() }
         #expect(model.presentation(for: broken)?.display
-            == .running(text: ProxyRelogin.awaitingBrowserText, canCancel: true))
-        model.cancel(accountID: broken.id)
+            == .running(
+                text: ProxyRelogin.awaitingBrowserText(label: broken.label, providerName: "Claude"),
+                canCancel: true
+            ))
+        model.cancel(account: broken)
         // …then the unread outcome, ahead of the action that is still armed.
-        #expect(model.presentation(for: broken)?.display == .note(ProxyRelogin.cancelledText))
+        #expect(model.presentation(for: broken)?.display
+            == .note(ProxyRelogin.cancelledText(label: broken.label, providerName: "Claude")))
     }
 }
 

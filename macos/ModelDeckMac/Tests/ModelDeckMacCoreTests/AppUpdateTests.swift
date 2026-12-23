@@ -3,8 +3,8 @@ import Testing
 @testable import ModelDeckMacCore
 
 // Issue #33 — app version derivation and the "Check for App Updates" state
-// machine (GitHub releases feed of the public repo; link-out only, no
-// self-replacing updater — that's issue #16's signed DMG work).
+// machine. Issue #685: the feed is the Sparkle appcast (the same one the
+// installer reads), no longer the GitHub API.
 
 @Suite("App version (issue #33)")
 struct AppVersionTests {
@@ -128,40 +128,108 @@ struct AppUpdateModelTests {
     }
 }
 
-@Suite("GitHub release checker (issue #33)")
-struct GitHubReleaseCheckerTests {
-    @Test func decodesTagAndReleasePage() async throws {
-        let transport = StubTransport(stubs: [.init(status: 200, body: #"""
-        {"tag_name": "v0.3.0", "html_url": "https://github.com/timharris707/modeldeck/releases/tag/v0.3.0", "name": "ModelDeck 0.3.0"}
-        """#)])
-        let checker = GitHubReleaseChecker(transport: transport)
+/// A single-item appcast the way scripts/generate-appcast.mjs renders it
+/// (placeholder version, fake signature). `description` nil = the
+/// pre-#685 shape.
+func appcastXML(
+    version: String, description: String? = nil, link: Bool = true, minimumSystemVersion: String = "14.0"
+) -> String {
+    let notesLink = link
+        ? "\n            <sparkle:releaseNotesLink>https://github.com/timharris707/modeldeck/releases/tag/v\(version)</sparkle:releaseNotesLink>"
+        : ""
+    let body = description.map { "\n            <description><![CDATA[\($0)]]></description>" } ?? ""
+    return """
+    <?xml version="1.0" encoding="utf-8"?>
+    <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+        <channel>
+            <title>ModelDeck</title>
+            <item>
+                <title>ModelDeck \(version)</title>
+                <pubDate>Wed, 22 Jul 2026 12:00:00 +0000</pubDate>\(notesLink)\(body)
+                <sparkle:version>512</sparkle:version>
+                <sparkle:shortVersionString>\(version)</sparkle:shortVersionString>
+                <sparkle:minimumSystemVersion>\(minimumSystemVersion)</sparkle:minimumSystemVersion>
+                <enclosure
+                    url="https://github.com/timharris707/modeldeck/releases/download/v\(version)/ModelDeck-\(version).dmg"
+                    length="4096"
+                    type="application/octet-stream"
+                    sparkle:edSignature="FAKEsigFAKEsig00=="
+                />
+            </item>
+        </channel>
+    </rss>
+    """
+}
+
+let emptyAppcastXML = """
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+    <channel>
+        <title>ModelDeck</title>
+    </channel>
+</rss>
+"""
+
+@Suite("Appcast release checker (issues #33, #685)")
+struct AppcastReleaseCheckerTests {
+    @Test func decodesVersionNotesAndReleasePageFromTheAppcast() async throws {
+        let transport = StubTransport(stubs: [.init(status: 200, body: appcastXML(
+            version: "0.3.0",
+            description: "# ModelDeck 0.3.0\n\nA lead paragraph.\n\n**Something changed.** And here is why."
+        ))])
+        let checker = AppcastReleaseChecker(transport: transport)
         let release = try await checker.latestRelease()
         #expect(release?.version == "0.3.0")
         #expect(release?.url.absoluteString == "https://github.com/timharris707/modeldeck/releases/tag/v0.3.0")
+        #expect(release?.notes?.hasPrefix("# ModelDeck 0.3.0") == true)
+        #expect(release?.notes?.contains("**Something changed.**") == true)
         // Read-only public GET — the daemon's mutation token never leaves
         // localhost, so it must not appear here.
         #expect(transport.requests.first?.value(forHTTPHeaderField: "x-modeldeck-token") == nil)
     }
 
-    @Test func notFoundMeansNoReleasesYet() async throws {
-        let transport = StubTransport(stubs: [.init(status: 404, body: #"{"message": "Not Found"}"#)])
-        let release = try await GitHubReleaseChecker(transport: transport).latestRelease()
+    @Test func checksTheSameFeedSparkleInstallsFrom() async throws {
+        let transport = StubTransport(stubs: [.init(status: 200, body: appcastXML(version: "0.3.0"))])
+        _ = try await AppcastReleaseChecker(transport: transport).latestRelease()
+        #expect(transport.requests.first?.url == AppcastReleaseChecker.defaultFeedURL)
+        #expect(AppcastReleaseChecker.defaultFeedURL.absoluteString
+            == "https://github.com/timharris707/modeldeck/releases/latest/download/appcast.xml")
+    }
+
+    // A pre-#685 appcast (no <description>) is still a perfectly good
+    // release — just one with no notes to read.
+    @Test func anAppcastWithoutADescriptionStillDecodes() async throws {
+        let transport = StubTransport(stubs: [.init(status: 200, body: appcastXML(version: "0.3.0"))])
+        let release = try await AppcastReleaseChecker(transport: transport).latestRelease()
+        #expect(release?.version == "0.3.0")
+        #expect(release?.notes == nil)
+    }
+
+    @Test func anEmptyChannelMeansNoReleasesYet() async throws {
+        let transport = StubTransport(stubs: [.init(status: 200, body: emptyAppcastXML)])
+        let release = try await AppcastReleaseChecker(transport: transport).latestRelease()
         #expect(release == nil)
     }
 
-    // The feed has its own error domain (PR #44 review note) — GitHub
-    // failures never masquerade as daemon client errors.
+    // The feed has its own error domain (PR #44 review note) — feed
+    // failures never masquerade as daemon client errors. #685: a 404 is a
+    // broken feed now (the appcast lives on the newest release), not "no
+    // releases yet".
     @Test func serverErrorThrowsFeedDomainError() async {
         let transport = StubTransport(stubs: [.init(status: 500, body: "oops")])
         await #expect(throws: AppReleaseCheckError.httpStatus(500)) {
-            _ = try await GitHubReleaseChecker(transport: transport).latestRelease()
+            _ = try await AppcastReleaseChecker(transport: transport).latestRelease()
+        }
+        let missing = StubTransport(stubs: [.init(status: 404, body: "Not Found")])
+        await #expect(throws: AppReleaseCheckError.httpStatus(404)) {
+            _ = try await AppcastReleaseChecker(transport: missing).latestRelease()
         }
     }
 
     @Test func malformedBodyThrowsFeedDomainError() async {
         let transport = StubTransport(stubs: [.init(status: 200, body: #"{"unexpected": true}"#)])
         await #expect(throws: AppReleaseCheckError.invalidResponse) {
-            _ = try await GitHubReleaseChecker(transport: transport).latestRelease()
+            _ = try await AppcastReleaseChecker(transport: transport).latestRelease()
         }
     }
 }
@@ -191,6 +259,26 @@ struct AppUpdateDialogTests {
         #expect(dialog?.title == "Version 0.3.0 is available")
         #expect(dialog?.message == "You're running v0.2.0. View the release to download it.")
         #expect(dialog?.releaseURL == releaseURL) // → View Release + Cancel
+    }
+
+    // Issue #675: the notes travel with the dialog, heading stripped, so the
+    // user reads what they are getting before clicking Update Now.
+    @Test func updateAvailableDialogCarriesTheReleaseNotes() {
+        let release = AppReleaseInfo(
+            version: "1.1.12",
+            url: releaseURL,
+            notes: "# ModelDeck 1.1.12\n\nA lead paragraph.\n\n**Bold lead.** Detail."
+        )
+        let dialog = AppUpdateModel.dialog(for: .updateAvailable(release), currentVersion: "1.1.11")
+        #expect(dialog?.releaseNotes == "A lead paragraph.\n\n**Bold lead.** Detail.")
+    }
+
+    @Test func aReleaseWithoutNotesGivesTheDialogNone() {
+        let release = AppReleaseInfo(version: "0.3.0", url: releaseURL)
+        let dialog = AppUpdateModel.dialog(for: .updateAvailable(release), currentVersion: "0.2.0")
+        #expect(dialog?.releaseNotes == nil)
+        // Nothing to read is silent, never an apology in the dialog.
+        #expect(dialog?.message == "You're running v0.2.0. View the release to download it.")
     }
 
     @Test func unavailableDialogKeepsTheHonestMessage() {
@@ -241,10 +329,7 @@ struct AppUpdateAutoCheckerTests {
     }
 
     private func freshDefaults() -> UserDefaults {
-        let suite = "auto-update-tests-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
-        return defaults
+        ScratchDefaults.make("auto-update-tests")
     }
 
     private func makeChecker(
@@ -261,17 +346,45 @@ struct AppUpdateAutoCheckerTests {
         )
     }
 
-    @Test func disabledByDefaultAndTogglePersists() {
+    // Issue #675 (Tim, 2026-09-19): ON out of the box. It shipped off, so a
+    // fresh install checked for updates only if someone found the switch.
+    @Test func enabledByDefaultAndTogglePersists() {
         let defaults = freshDefaults()
         let auto = makeChecker(
             checker: StubReleaseChecker(), defaults: defaults,
             clock: TestClock(), log: NotificationLog())
+        #expect(auto.isEnabled)
+        auto.setEnabled(false)
         #expect(!auto.isEnabled)
+        #expect(!defaults.bool(forKey: AppUpdateAutoChecker.enabledDefaultsKey))
         auto.setEnabled(true)
         #expect(auto.isEnabled)
         #expect(defaults.bool(forKey: AppUpdateAutoChecker.enabledDefaultsKey))
-        auto.setEnabled(false)
-        #expect(!defaults.bool(forKey: AppUpdateAutoChecker.enabledDefaultsKey))
+    }
+
+    // TRIPWIRE auto-check-default-on: the default must never overrule a user
+    // who turned automatic checks OFF — that persisted false outlives every
+    // relaunch, and re-enabling it behind their back is the regression.
+    @Test func aStoredOffChoiceSurvivesTheNewDefault() {
+        let defaults = freshDefaults()
+        let first = makeChecker(
+            checker: StubReleaseChecker(), defaults: defaults,
+            clock: TestClock(), log: NotificationLog())
+        first.setEnabled(false)
+        // Next launch, same stored preference.
+        let relaunched = makeChecker(
+            checker: StubReleaseChecker(), defaults: defaults,
+            clock: TestClock(), log: NotificationLog())
+        #expect(!relaunched.isEnabled)
+    }
+
+    @Test func aStoredOnChoiceIsAlsoHonoured() {
+        let defaults = freshDefaults()
+        defaults.set(true, forKey: AppUpdateAutoChecker.enabledDefaultsKey)
+        let auto = makeChecker(
+            checker: StubReleaseChecker(), defaults: defaults,
+            clock: TestClock(), log: NotificationLog())
+        #expect(auto.isEnabled)
     }
 
     @Test func dueRuleIsDailyFromTheLastCheck() {
@@ -287,6 +400,8 @@ struct AppUpdateAutoCheckerTests {
         let auto = makeChecker(
             checker: checker, defaults: freshDefaults(),
             clock: TestClock(), log: NotificationLog())
+        // Issue #675: the toggle now starts ON, so the off case is set here.
+        auto.setEnabled(false)
         await auto.checkIfDue()
         #expect(checker.callCount == 0)
     }
@@ -379,5 +494,35 @@ struct AppUpdateAutoCheckerTests {
             currentVersion: nil
         )
         #expect(!devNote.body.contains("You're running"))
+    }
+}
+
+// Issue #675 — the release body as the dialog shows it.
+@Suite("Release notes for display (issue #675)")
+struct AppReleaseNotesTests {
+    @Test func dropsTheReleaseHeadingTheDialogTitleAlreadyShows() {
+        let raw = "# ModelDeck 1.1.12\n\nThis release fixes the update flow.\n\n- one\n- two"
+        #expect(AppReleaseNotes.forDisplay(raw)
+            == "This release fixes the update flow.\n\n- one\n- two")
+    }
+
+    @Test func aBodyWithNoHeadingIsLeftAlone() {
+        #expect(AppReleaseNotes.forDisplay("Just a paragraph.") == "Just a paragraph.")
+    }
+
+    @Test func windowsLineEndingsAndBlankEdgesAreNormalized() {
+        #expect(AppReleaseNotes.forDisplay("\r\n# ModelDeck 1.0.0\r\n\r\nBody.\r\n\r\n") == "Body.")
+    }
+
+    @Test func nothingToReadIsNil() {
+        #expect(AppReleaseNotes.forDisplay(nil) == nil)
+        #expect(AppReleaseNotes.forDisplay("") == nil)
+        #expect(AppReleaseNotes.forDisplay("   \n\n") == nil)
+        // Heading only: the dialog title already says that much.
+        #expect(AppReleaseNotes.forDisplay("# ModelDeck 1.1.12\n") == nil)
+    }
+
+    @Test func aDeeperHeadingIsNotMistakenForTheTitle() {
+        #expect(AppReleaseNotes.forDisplay("## Fixes\n\nBody.") == "## Fixes\n\nBody.")
     }
 }

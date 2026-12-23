@@ -358,7 +358,7 @@ public enum AvailabilityHealthEngine {
             return claudeTierWeight(account.metadata?.claudePlan ?? account.metadata?.plan)
         case .codex:
             return codexTierWeight(account.metadata?.codexPlan ?? account.metadata?.plan)
-        case .grok:
+        case .google, .grok:
             // No calibrated tier ladder for Grok's plans yet (0035 stages the
             // pool work after the quota probe), so every account weighs 1 and
             // says so — the "tier unknown" path this type already has.
@@ -371,6 +371,8 @@ public enum AvailabilityHealthEngine {
             return AvailabilityTierWeight(value: multiplier, isKnown: true)
         }
         let words = planWords(plan)
+        // Ultra is Max 20x renamed (Anthropic, 2026-10-30, issue #799).
+        if words.contains("ultra") { return AvailabilityTierWeight(value: 20, isKnown: true) }
         if words.contains("max") { return AvailabilityTierWeight(value: 5, isKnown: true) }
         if words.contains("pro") || words.contains("team") {
             return AvailabilityTierWeight(value: 1, isKnown: true)
@@ -392,7 +394,7 @@ public enum AvailabilityHealthEngine {
     /// on one exact payload spelling.
     private static func planWords(_ plan: ProviderPlanInfo?) -> Set<String> {
         var words: Set<String> = []
-        for raw in [plan?.subscriptionType, plan?.rateLimitTier].compactMap({ $0 }) {
+        for raw in [plan?.subscriptionType, plan?.rateLimitTier, plan?.displayName].compactMap({ $0 }) {
             for token in raw.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
                 words.insert(String(token))
             }
@@ -402,11 +404,14 @@ public enum AvailabilityHealthEngine {
 
     // MARK: - Pool building (driver scopes + exclusions)
 
-    /// Driver scopes match the proxy-rebalance policy: claude → "Fable
-    /// weekly" (fallback "weekly"), codex → "weekly" only. Matching is
-    /// case-insensitive with the daemon's generic-weekly synonyms
-    /// ("week"/"7d"); model-scoped weeklies like "GPT-5-Codex weekly" never
-    /// match the generic scope.
+    /// The Fable-basis driver scopes: claude → "Fable weekly" (fallback
+    /// "weekly"), codex → "weekly" only. Matching is case-insensitive with
+    /// the daemon's generic-weekly synonyms ("week"/"7d"); model-scoped
+    /// weeklies like "GPT-5-Codex weekly" never match the generic scope.
+    /// Since 2026-10-08 (decision 0044) the proxy-rebalance policy drives
+    /// on the general weekly, and the app passes `generalWeekly: true`
+    /// unless the deck leads with the model window; this no-argument form
+    /// keeps the Fable basis for callers that ask for it by name.
     static func driverScopes(for provider: DeckProvider) -> (primary: String, fallback: String?) {
         driverScopes(for: provider, generalWeekly: false)
     }
@@ -435,7 +440,7 @@ public enum AvailabilityHealthEngine {
         // ones are deliberately EXCLUDED (with an accurate reason, see
         // `missingDriverReason`) until the simulation is period-aware. Making
         // it period-aware is the real fix and is not attempted here.
-        case .grok: return ("weekly", nil)
+        case .google, .grok: return ("weekly", nil)
         }
     }
 
@@ -457,12 +462,21 @@ public enum AvailabilityHealthEngine {
     /// — a Grok subscription billed monthly has usage data, and telling its
     /// owner there is none sends them looking for a refresh problem that
     /// doesn't exist. Name the window instead.
-    static func missingDriverReason(in rows: [UsageSnapshot]) -> String {
+    /// A failed refresh is named too (public issue #13): "no weekly usage
+    /// data" sent an owner looking at limits when Codex was never found.
+    static func missingDriverReason(
+        in rows: [UsageSnapshot], refreshError: AccountRefreshError? = nil
+    ) -> String {
         let scopes = Set(rows.map { normalizedScope($0.scope) })
         if scopes.contains("monthly") { return "monthly window, not weekly" }
         // The daemon's fallback when the provider states a percent but not
         // which period it belongs to.
         if scopes.contains("usage period") { return "window is not known to be weekly" }
+        let message = (refreshError?.message ?? "").split(whereSeparator: \.isNewline).first
+            .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+        if !message.isEmpty {
+            return "last refresh failed: \(message.count > 100 ? message.prefix(99) + "…" : message)"
+        }
         return "no weekly usage data"
     }
 
@@ -525,7 +539,8 @@ public enum AvailabilityHealthEngine {
             let snapshot = driverSnapshot(for: provider, in: rows, generalWeekly: generalWeekly)
             guard let snapshot else {
                 excluded.append(AvailabilityExclusion(
-                    label: account.label, reason: flaggedAuthReason ?? missingDriverReason(in: rows)
+                    label: account.label, reason: flaggedAuthReason
+                        ?? missingDriverReason(in: rows, refreshError: account.lastRefreshError)
                 ))
                 continue
             }

@@ -27,12 +27,12 @@ test('CLIProxyAPI pin records the resolved release, commit, and official Go arch
   const pin = readCLIProxyPin(fileURLToPath(pinPath));
   assert.deepEqual(pin, {
     repository: 'https://github.com/router-for-me/CLIProxyAPI',
-    tag: 'v7.2.149',
-    commit: '2a6b87aca083a5bf498ac1f68a1b636c500d7aaa',
-    goVersion: '1.26.4',
-    goDarwinArm64Sha256: 'b62ad2b6d7d2464f12a5bcad7ff47f19d08325773b5efd21610e445a05a9bf53',
+    tag: 'v8.0.47',
+    commit: '90c447d3a8727d115aa7552ec93ce023736ed492',
+    goVersion: '1.26.10',
+    goDarwinArm64Sha256: '0b5183492292ada170f9b561a834863808dd02edba599e4ad0e89899330020b3',
     bundlePath: 'Contents/Resources/cliproxyapi/cliproxyapi',
-    version: '7.2.149',
+    version: '8.0.47',
   });
 });
 
@@ -185,7 +185,7 @@ test('build script validates arguments and check-only stays offline', () => {
 // a version-matching local toolchain is not attestation, so a signing build
 // only ever accepts the checksum-verified official archive. TRIPWIRE
 // cliproxyapi-pinned-toolchain-only.
-test('signing builds refuse unpinned Go toolchains without the explicit escape hatch', () => {
+test('signing builds refuse unpinned Go toolchains without the explicit escape hatch', { skip: process.platform !== 'darwin' && 'macOS release build' }, () => {
   const script = fileURLToPath(buildScript);
 
   let result = spawnSync('bash', [script, '--help'], { encoding: 'utf8' });

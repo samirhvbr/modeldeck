@@ -13,9 +13,13 @@ import Observation
 /// one way that matters here: its column is shown only when Grok accounts
 /// actually exist (see `DeckBuilder.columns`), so a deck with no Grok costs
 /// exactly the same space it always did.
+///
+/// Issue #873 added Google, for the usage page's Google AI card only: no
+/// account of its own, so its column shows only while that card is there.
 public enum DeckProvider: String, CaseIterable, Equatable, Sendable {
     case claude
     case codex
+    case google
     case grok
 
     /// Lenient mapping from the daemon's `provider` strings.
@@ -23,6 +27,7 @@ public enum DeckProvider: String, CaseIterable, Equatable, Sendable {
         switch raw.lowercased() {
         case "claude", "anthropic": return .claude
         case "codex", "openai": return .codex
+        case "google": return .google
         case "grok", "xai": return .grok
         default: return nil
         }
@@ -33,6 +38,7 @@ public enum DeckProvider: String, CaseIterable, Equatable, Sendable {
         switch self {
         case .claude: return "Claude"
         case .codex: return "Codex"
+        case .google: return "Google"
         case .grok: return "Grok"
         }
     }
@@ -57,7 +63,7 @@ public enum DeckProvider: String, CaseIterable, Equatable, Sendable {
     public var hasAvailabilityHealth: Bool {
         switch self {
         case .claude, .codex: return true
-        case .grok: return false
+        case .google, .grok: return false
         }
     }
 }
@@ -70,6 +76,15 @@ public enum DeckProvider: String, CaseIterable, Equatable, Sendable {
 public enum DeckLayout: String, Equatable, Sendable {
     case twoColumn = "two-column"
     case singleColumn = "single-column"
+
+    /// The name both Layout menus show. Not "Two columns": the deck has one
+    /// column per provider, three once a Google card is there.
+    public var menuLabel: String {
+        switch self {
+        case .twoColumn: return "Column per provider"
+        case .singleColumn: return "Single column"
+        }
+    }
 }
 
 /// How wide the deck has to be to hold what it is showing.
@@ -237,6 +252,42 @@ public enum UsageSeverity: Equatable, Sendable {
     }
 }
 
+/// Issue #746 (Tim, 2026-10-08): which window a Claude card's collapsed
+/// line leads with. Replaces the 2026-08-02 "lead with the model window"
+/// switch: Opus 5.5 draws from the all-models weekly and Anthropic reports
+/// no Opus-specific window, so "show me what I actually use" needs a choice
+/// of window class, not a Fable switch. One value for the deck (Settings →
+/// General) plus an optional per-card override (the card's context menu).
+/// Keyed on the window CLASS, never a model name, so a provider-side rename
+/// never strands a choice. `.lowest` is the original rule: the lowest %
+/// left, reset-soonest tie-break.
+public enum DeckLeadWindow: String, Equatable, Hashable, Sendable, CaseIterable {
+    case lowest
+    case fiveHour = "5h"
+    case generalWeekly = "weekly"
+    case modelWeekly = "model"
+
+    /// The window class to bind, or nil for the lowest-window rule.
+    public var pinWindow: MenuBarPinResolver.PinWindow? {
+        switch self {
+        case .lowest: return nil
+        case .fiveHour: return .fiveHour
+        case .generalWeekly: return .generalWeekly
+        case .modelWeekly: return .modelWeekly
+        }
+    }
+
+    /// Plain-words name for Settings, where no card supplies a title.
+    public var title: String {
+        switch self {
+        case .lowest: return "Lowest window"
+        case .fiveHour: return "5-hour limit"
+        case .generalWeekly: return "Weekly · all models"
+        case .modelWeekly: return "Model weekly (e.g. Fable)"
+        }
+    }
+}
+
 /// One rate-limit window inside an account row (5-hour / weekly / model-scoped).
 public struct DeckWindow: Equatable, Identifiable, Sendable {
     public var scope: String
@@ -249,7 +300,7 @@ public struct DeckWindow: Equatable, Identifiable, Sendable {
     /// Issue #101: how this window's reset presents — `.anchored` (normal
     /// timestamp), `.unanchored` (no usage this period; the provider's
     /// resetsAt is a drifting placeholder, so `resetText` carries the
-    /// "resets N after first use" copy instead), or `.recentlyRolled`
+    /// "Starts on first use" copy instead), or `.recentlyRolled`
     /// (annotated via `rolloverText`). See WindowPresentation.swift for
     /// the detection heuristics.
     public var anchor: WindowAnchor
@@ -269,6 +320,9 @@ public struct DeckWindow: Equatable, Identifiable, Sendable {
     /// render as if current, and a fresh % is never fabricated. Pure
     /// render-time derivation; the stored snapshot fields are untouched.
     public var idleRollforward: IdleRollforward.Notice?
+    /// Issue #771: when the provider reported this reading — the "This week"
+    /// graph ends its line on it, so the dot matches the card's number.
+    public var observedAt: Date?
 
     public var id: String { scope }
 
@@ -344,8 +398,8 @@ public struct DeckWindow: Equatable, Identifiable, Sendable {
     /// window — rate-limit and spend alike), absence reads better than
     /// noise, and the hover tooltip keeps the fuller explanation
     /// (`resetTooltip` explains the missing report). Preserved as
-    /// information, not placeholder: the #101 unanchored copy ("Resets
-    /// 7 days after first use") — keyed on the anchor, not the date,
+    /// information, not placeholder: the #101 unanchored copy
+    /// ("Starts on first use") — keyed on the anchor, not the date,
     /// because an unanchored window deliberately IGNORES its drifting
     /// `resetsAt` — and any real reset timestamp, which renders as always.
     /// Issue #247 narrows #145's empty slot: a FULL window with a null
@@ -379,7 +433,8 @@ public struct DeckWindow: Equatable, Identifiable, Sendable {
         anchor: WindowAnchor = .anchored,
         rolloverText: String? = nil,
         spendText: String? = nil,
-        idleRollforward: IdleRollforward.Notice? = nil
+        idleRollforward: IdleRollforward.Notice? = nil,
+        observedAt: Date? = nil
     ) {
         self.scope = scope
         self.title = title
@@ -392,6 +447,7 @@ public struct DeckWindow: Equatable, Identifiable, Sendable {
         self.rolloverText = rolloverText
         self.spendText = spendText
         self.idleRollforward = idleRollforward
+        self.observedAt = observedAt
     }
 }
 
@@ -399,6 +455,7 @@ public struct DeckWindow: Equatable, Identifiable, Sendable {
 /// % left, and next reset; expanded it lists every window.
 public struct DeckAccountRow: Equatable, Identifiable, Sendable {
     public var account: DeckAccount
+    public var proxy: DeckProxyStatus?
     public var provider: DeckProvider?
     public var windows: [DeckWindow]
     /// Whether this is the provider's DB-default account (the account the
@@ -416,24 +473,34 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
     /// window filtering). Feeds the per-card staleness marker; nil when no
     /// snapshot carries a parseable `observedAt`.
     public var newestObservedAt: Date?
-    /// Tim directive 2026-08-02: when ON, the card's binding window prefers
-    /// the model-scoped weekly (the "Weekly · Fable" class of window) over
-    /// the generic pool — the burst 5-hour window is noise for someone who
-    /// only plans around the model quota. Deliberately NOT keyed to a model
-    /// name: the preference follows whatever model-scoped window the daemon
-    /// reports, so a provider-side rename never strands it. Rows without a
-    /// measurable model-scoped window keep today's behavior (the preference
-    /// can never hide the only data a card has), and every derived value —
-    /// sort keys, summary, meter — follows the binding window, preserving
-    /// the #43 "visible order matches visible text" invariant.
-    public var prefersModelWindowHeadline: Bool
+    /// Issue #836: the newest reading this card took from the usage page,
+    /// with the page's name for where it came from ("Linux · T3").
+    public var hubReading: HubReading?
+    public struct HubReading: Equatable, Sendable {
+        public var observedAt: Date
+        public var source: String?
+        public init(observedAt: Date, source: String?) {
+            self.observedAt = observedAt
+            self.source = source
+        }
+    }
+    /// Issue #746 (Tim, 2026-10-08; supersedes the 2026-08-02 model-window
+    /// switch): the window class this card's collapsed line leads with —
+    /// the deck-wide choice, or the card's own override when one is set.
+    /// `.lowest` is the original rule. Keyed to a window CLASS, never a
+    /// model name, so a provider-side rename never strands it. A row that
+    /// doesn't report the chosen class keeps the lowest-window pick (no
+    /// preference can hide the only data a card has), and every derived
+    /// value — sort keys, summary, meter — follows the binding window,
+    /// preserving the #43 "visible order matches visible text" invariant.
+    public var leadWindow: DeckLeadWindow
     /// Issue #254 (Tim, 2026-08-05): the deck header's window toggle — when
     /// ON, Claude cards bind to the GENERAL weekly window ("Weekly · all
     /// models") instead of whatever they would otherwise headline. It
-    /// OVERRIDES `prefersModelWindowHeadline` rather than competing with it,
-    /// so the header button reads as the plain two-position switch Tim asked
-    /// for (Fable ↔ Weekly) while a fresh install's default headline is
-    /// untouched.
+    /// OVERRIDES `leadWindow` (deck-wide and per-card alike) rather than
+    /// competing with it, so the header button reads as the plain
+    /// two-position switch Tim asked for while a fresh install's default
+    /// headline is untouched.
     ///
     /// Motivation: the proxy's Fable/non-Fable split routing keeps accounts
     /// serving Sonnet/Opus on their general weekly quota after their Fable
@@ -539,7 +606,8 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
     /// same way — the split changes wording/tone/color on the ONE notice
     /// line, never the card's footprint or notice count.
     public func staleness(now: Date, autoRefreshInterval: TimeInterval) -> DeckFreshness.CardStaleness? {
-        guard keychainRecovery == nil, signInRecovery == nil else { return nil }
+        guard keychainRecovery == nil, signInRecovery == nil,
+              !DeckFreshness.usesRemotePool(for: account, proxy: proxy) else { return nil }
         return DeckFreshness.cardStaleness(
             newestObservedAt: newestObservedAt,
             lastRefreshError: account.lastRefreshError,
@@ -557,6 +625,29 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
         DeckFreshness.keychainRecovery(for: account)
     }
 
+    /// The pool hub, rather than a local sign-in, explains these accounts (#832).
+    public func remotePoolNotice(now: Date) -> (text: String, isWarning: Bool)? {
+        guard DeckFreshness.usesRemotePool(for: account, proxy: proxy) else { return nil }
+        let host = proxy?.hub.flatMap { ProxyRoleCopy.hubPage($0.url)?.host }
+        let location = host.map { " on \($0)" } ?? " on another machine"
+        if let hub = proxy?.hub {
+            let freshness = ProxyRoleCopy.hubFreshness(hub, now: now)
+            if freshness == ProxyRoleCopy.hubNotAnswering {
+                return ("Pool hub\(location) is not answering", true)
+            }
+            if freshness == ProxyRoleCopy.hubNoFreshData {
+                return ("Pool hub\(location) has no fresh data", true)
+            }
+        }
+        // #836: numbers from the usage page say how old they are and where
+        // the page got them, as the page itself does.
+        if let hubReading {
+            let age = DeckFreshness.ageText(observedAt: hubReading.observedAt, now: now)
+            return (["Read \(age)", hubReading.source].compactMap { $0 }.joined(separator: " · "), false)
+        }
+        return ("Uses the pool\(location)", false)
+    }
+
     /// Issue #114: non-nil when the daemon reported `signin-required` — the
     /// stored sign-in is missing or expired (for Claude, the structural fate
     /// of every non-active account under CLI ≥ 2.1.216). The card renders an
@@ -567,7 +658,7 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
     /// or an old daemon: today's alarm verbatim). Same slot, same #118
     /// one-click path either way.
     public var signInRecovery: DeckFreshness.SignInRecovery? {
-        DeckFreshness.signInRecovery(for: account)
+        DeckFreshness.signInRecovery(for: account, proxy: proxy)
     }
 
     /// Issue #264: the clocked variant the deck card renders — upgrades the
@@ -586,7 +677,8 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
             for: account,
             newestObservedAt: newestObservedAt,
             now: now,
-            autoRefreshInterval: autoRefreshInterval
+            autoRefreshInterval: autoRefreshInterval,
+            proxy: proxy
         )
     }
 
@@ -614,23 +706,38 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
     /// the same percent shows a reset time. Only when NO tied window has a
     /// reset does the pick fall back to display order (5-hour first).
     public var worstWindow: DeckWindow? {
+        Self.leadWindow(
+            in: windows, provider: provider, leadWindow: leadWindow,
+            prefersGeneralWeeklyHeadline: prefersGeneralWeeklyHeadline
+        )
+    }
+
+    /// The `worstWindow` rule over any window list, so a read-only page
+    /// card (issue #868) leads with the same line an account card would.
+    public static func leadWindow(
+        in windows: [DeckWindow],
+        provider: DeckProvider?,
+        leadWindow: DeckLeadWindow,
+        prefersGeneralWeeklyHeadline: Bool
+    ) -> DeckWindow? {
         let measurable = windows.filter { $0.remainingPercent != nil }
         let rateLimits = measurable.filter { !$0.isSpend }
         var eligible = rateLimits.isEmpty ? measurable : rateLimits
         // Claude cards ONLY (Tim's 0.3.15 report): Codex also reports a
         // model-scoped weekly ("GPT-…-Codex weekly"), and the preference
         // grabbing it replaced the real weekly headline with a fresh-window
-        // 100%. The directive was always about the Claude/Fable quota;
-        // Codex keeps its lowest-window headline regardless of the setting.
+        // 100%. The directive was always about the Claude quota; Codex
+        // keeps its lowest-window headline regardless of the setting.
         // Issue #254: the header toggle wins when it's on — it is the more
-        // immediate, explicitly-clicked control, and the two preferences
-        // name mutually exclusive windows (general weekly vs model weekly).
+        // immediate, explicitly-clicked control. Issue #746: otherwise the
+        // chosen window class binds (a per-card override is already folded
+        // into `leadWindow`), and `.lowest` leaves the search alone.
         if prefersGeneralWeeklyHeadline, provider == .claude {
             let generalWeekly = eligible.filter { DeckBuilder.windowRank(scope: $0.scope) == 1 }
             if !generalWeekly.isEmpty { eligible = generalWeekly }
-        } else if prefersModelWindowHeadline, provider == .claude {
-            let modelScoped = eligible.filter { DeckBuilder.windowRank(scope: $0.scope) == 2 }
-            if !modelScoped.isEmpty { eligible = modelScoped }
+        } else if provider == .claude, let chosen = leadWindow.pinWindow {
+            let matching = eligible.filter { chosen.matches(scope: $0.scope) }
+            if !matching.isEmpty { eligible = matching }
         }
         guard let worst = eligible.compactMap(\.remainingPercent).min() else {
             // Issue #139 (CodeRabbit, PR #142): an amount-only spend row —
@@ -715,15 +822,9 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
     /// no longer render an activation marker, the old ", active" / pending
     /// speech is gone (that state lives in Settings → Accounts); the single
     /// checkmark's "shown in menu bar" meaning is spoken instead.
-    ///
-    /// Issue #503: the time-to-dry caption is a plain `Text` inside the same
-    /// suppressed subtree, so its phrase arrives here as `forecast` — nil
-    /// (no forecast) adds nothing at all, which is exactly what the row
-    /// shows. Same trap as #65/#113/#272, same fix: derive here, test here.
     public func accessibilityLabel(
         showsIdentity: Bool,
-        isMenuBarSource: Bool = false,
-        forecast: ExhaustionForecastPresentation? = nil
+        isMenuBarSource: Bool = false
     ) -> String {
         let identity = showsIdentity
             ? (account.identity.flatMap { $0.isEmpty ? nil : ", \($0)" } ?? "")
@@ -750,9 +851,6 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
                     : ", proxy routing weight \(weight.weight)"
             }
         }
-        if let forecast {
-            label += ", \(forecast.accessibilityPhrase)"
-        }
         return label
     }
 
@@ -763,16 +861,20 @@ public struct DeckAccountRow: Equatable, Identifiable, Sendable {
         isActive: Bool,
         activationState: ProviderActivationState = .unknown,
         newestObservedAt: Date? = nil,
-        prefersModelWindowHeadline: Bool = false,
-        prefersGeneralWeeklyHeadline: Bool = false
+        leadWindow: DeckLeadWindow = .lowest,
+        prefersGeneralWeeklyHeadline: Bool = false,
+        proxy: DeckProxyStatus? = nil,
+        hubReading: HubReading? = nil
     ) {
+        self.proxy = proxy
+        self.hubReading = hubReading
         self.account = account
         self.provider = provider
         self.windows = windows
         self.isActive = isActive
         self.activationState = activationState
         self.newestObservedAt = newestObservedAt
-        self.prefersModelWindowHeadline = prefersModelWindowHeadline
+        self.leadWindow = leadWindow
         self.prefersGeneralWeeklyHeadline = prefersGeneralWeeklyHeadline
     }
 }
@@ -799,13 +901,104 @@ public struct DeckColumn: Equatable, Identifiable, Sendable {
         // ones included — hiding is visual, and the count not shrinking is
         // the quiet cue that rows are filtered, not gone.
         let total = rows.count + hiddenAccountCount
+        // Issue #871: "0 subscriptions" over a page card would contradict it.
+        if total == 0, !pageCards.isEmpty { return "" }
         return total == 1 ? "1 subscription" : "\(total) subscriptions"
     }
 
-    public init(provider: DeckProvider, rows: [DeckAccountRow], hiddenAccountCount: Int = 0) {
+    /// The line a column with no visible account shows, or nil when its page
+    /// cards fill it (issue #871).
+    public var emptyText: String? {
+        guard rows.isEmpty else { return nil }
+        // Issue #319: an all-hidden column says so instead of the
+        // misleading "No subscriptions" (the count above still states the
+        // roster total). The footer eye and Settings stay reachable,
+        // so this state never strands anyone.
+        if hiddenAccountCount > 0 { return "All subscriptions hidden" }
+        return pageCards.isEmpty ? "No subscriptions" : nil
+    }
+
+    /// Issue #868: usage-page cards this Mac has no account for, listed
+    /// read-only under the provider's own cards. Not counted as subscriptions.
+    public var pageCards: [DeckPageCardRow]
+
+    public init(provider: DeckProvider, rows: [DeckAccountRow], hiddenAccountCount: Int = 0, pageCards: [DeckPageCardRow] = []) {
         self.provider = provider
         self.rows = rows
         self.hiddenAccountCount = hiddenAccountCount
+        self.pageCards = pageCards
+    }
+}
+
+/// Issue #868: one read-only usage-page card: its name, tier, windows,
+/// and the line saying where and when the page read it.
+public struct DeckPageCardRow: Equatable, Identifiable, Sendable {
+    public var id: String
+    public var label: String
+    public var team: Bool
+    /// The muted word after the name: "Team", or the card's plan (#871).
+    public var tier: String?
+    public var provider: DeckProvider?
+    public var windows: [DeckWindow]
+    /// The line the collapsed card shows, picked like an account card's.
+    public var lead: DeckWindow?
+    public var sourceText: String
+    /// Shown only with "Show subscription emails" on, like an account card's.
+    public var email: String?
+    /// Why the page could not take a newer reading (#873), or nil.
+    public var problem: String?
+
+    public init(
+        id: String, label: String, team: Bool, tier: String? = nil, provider: DeckProvider? = nil,
+        windows: [DeckWindow], lead: DeckWindow? = nil, sourceText: String, email: String? = nil, problem: String? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.team = team
+        self.tier = tier ?? (team ? "Team" : nil)
+        self.provider = provider
+        self.windows = windows
+        self.lead = lead ?? windows.first
+        self.sourceText = sourceText
+        self.email = email
+        self.problem = problem
+    }
+
+    /// The deck row for a daemon page card, or nil when it has neither a
+    /// window nor a problem to tell.
+    public static func make(
+        _ card: DeckPageCard,
+        thresholds: UsageThresholds,
+        now: Date,
+        leadWindow: DeckLeadWindow = .lowest,
+        prefersGeneralWeeklyHeadline: Bool = false
+    ) -> DeckPageCardRow? {
+        let provider = DeckProvider.from(card.provider)
+        let windows = card.usage
+            .map { DeckBuilder.window(from: $0, thresholds: thresholds, now: now) }
+            .filter { !DeckBuilder.isMeaninglessWindow($0) }
+            .sorted { lhs, rhs in
+                let l = DeckBuilder.windowRank(scope: lhs.scope)
+                let r = DeckBuilder.windowRank(scope: rhs.scope)
+                if l != r { return l < r }
+                return lhs.scope.localizedCaseInsensitiveCompare(rhs.scope) == .orderedAscending
+            }
+        guard !windows.isEmpty || card.problem != nil else { return nil }
+        let lead = DeckAccountRow.leadWindow(
+            in: windows, provider: provider, leadWindow: leadWindow,
+            prefersGeneralWeeklyHeadline: prefersGeneralWeeklyHeadline
+        )
+        let newest = card.usage.compactMap { snapshot in
+            DeckDateParsing.date(from: snapshot.observedAt).map { (at: $0, source: snapshot.hubSource) }
+        }.max { $0.at < $1.at }
+        let read = newest.map { "Read \(DeckFreshness.ageText(observedAt: $0.at, now: now))" }
+        // A card whose account is known reads like an account card.
+        let parts: [String?] = [read, newest?.source, card.email == nil ? "from the usage page" : nil]
+        let sourceText = parts.compactMap { $0 }.joined(separator: " · ")
+        return DeckPageCardRow(
+            id: card.id, label: card.label, team: card.team == true, tier: card.team == true ? nil : card.plan, provider: provider,
+            windows: windows, lead: lead, sourceText: sourceText, email: card.email, problem: card.problem
+        )
     }
 }
 
@@ -918,14 +1111,25 @@ public final class DeckChangeTracker {
 
 /// Pure builders turning daemon `DeckState` into deck rows/columns.
 public enum DeckBuilder {
+    /// Counts `rows` builds in the current task. Tests bind it to prove one
+    /// render builds once, whichever path a reader takes (issue #752).
+    @TaskLocal static var buildCounter: BuildCounter?
+
+    final class BuildCounter: @unchecked Sendable {
+        var count = 0
+        var pageCards = 0
+    }
+
     /// All rows for enabled accounts, unsorted.
     public static func rows(
         state: DeckState,
         thresholds: UsageThresholds = .default,
         now: Date = Date(),
-        preferModelWindowHeadline: Bool = false,
+        leadWindow: DeckLeadWindow = .lowest,
+        leadWindowOverrides: [String: DeckLeadWindow] = [:],
         preferGeneralWeeklyHeadline: Bool = false
     ) -> [DeckAccountRow] {
+        buildCounter?.count += 1
         let usageByAccount = Dictionary(grouping: state.usage, by: \.accountId)
         return state.accounts
             .filter(\.enabled)
@@ -934,6 +1138,7 @@ public enum DeckBuilder {
                 let windows = snapshots
                     .map { window(from: $0, thresholds: thresholds, now: now) }
                     .filter { !isMeaninglessWindow($0) }
+                    .filter { !isUnusedCodexModelWindow($0, provider: DeckProvider.from(account.provider)) }
                     .sorted { lhs, rhs in
                         let l = windowRank(scope: lhs.scope)
                         let r = windowRank(scope: rhs.scope)
@@ -952,8 +1157,18 @@ public enum DeckBuilder {
                     newestObservedAt: snapshots
                         .compactMap { DeckDateParsing.date(from: $0.observedAt) }
                         .max(),
-                    prefersModelWindowHeadline: preferModelWindowHeadline,
-                    prefersGeneralWeeklyHeadline: preferGeneralWeeklyHeadline
+                    // Issue #746: a per-card override wins over the deck setting.
+                    leadWindow: leadWindowOverrides[account.id] ?? leadWindow,
+                    prefersGeneralWeeklyHeadline: preferGeneralWeeklyHeadline,
+                    proxy: state.proxy,
+                    hubReading: snapshots
+                        .filter { $0.source == "pool-hub" }
+                        .compactMap { snapshot in
+                            DeckDateParsing.date(from: snapshot.observedAt).map {
+                                DeckAccountRow.HubReading(observedAt: $0, source: snapshot.hubSource)
+                            }
+                        }
+                        .max { $0.observedAt < $1.observedAt }
                 )
             }
     }
@@ -1024,14 +1239,15 @@ public enum DeckBuilder {
         }
     }
 
-    /// Provider grouping order: Claude first, Codex second, Grok third
+    /// Provider grouping order: Claude, Codex, Google, then Grok
     /// (mirroring the column left→right order), unknown providers last.
     static func providerRank(_ provider: DeckProvider?) -> Int {
         switch provider {
         case .claude: return 0
         case .codex: return 1
-        case .grok: return 2
-        case nil: return 3
+        case .google: return 2
+        case .grok: return 3
+        case nil: return 4
         }
     }
 
@@ -1049,20 +1265,58 @@ public enum DeckBuilder {
         direction: DeckSortDirection = .ascending,
         thresholds: UsageThresholds = .default,
         now: Date = Date(),
-        preferModelWindowHeadline: Bool = false,
+        leadWindow: DeckLeadWindow = .lowest,
+        leadWindowOverrides: [String: DeckLeadWindow] = [:],
         preferGeneralWeeklyHeadline: Bool = false
     ) -> [DeckColumn] {
-        let allRows = rows(
-            state: state, thresholds: thresholds, now: now,
-            preferModelWindowHeadline: preferModelWindowHeadline,
-            preferGeneralWeeklyHeadline: preferGeneralWeeklyHeadline
+        columns(
+            rows: rows(
+                state: state, thresholds: thresholds, now: now,
+                leadWindow: leadWindow, leadWindowOverrides: leadWindowOverrides,
+                preferGeneralWeeklyHeadline: preferGeneralWeeklyHeadline
+            ),
+            pageCards: pageCards(
+                state: state, thresholds: thresholds, now: now, leadWindow: leadWindow,
+                preferGeneralWeeklyHeadline: preferGeneralWeeklyHeadline
+            ),
+            sortOrder: sortOrder, direction: direction
         )
-        return [DeckProvider.claude, .codex, .grok].compactMap { provider in
+    }
+
+    /// Column mode from already-built cards, so one build can feed every
+    /// reader of a render (`DeckPopoverModel.cards(for:now:)`).
+    public static func columns(
+        rows allRows: [DeckAccountRow],
+        pageCards: [DeckPageCardRow] = [],
+        sortOrder: DeckSortOrder,
+        direction: DeckSortDirection = .ascending
+    ) -> [DeckColumn] {
+        [DeckProvider.claude, .codex, .google, .grok].compactMap { provider in
             let providerRows = allRows.filter { $0.provider == provider }
+            let providerCards = pageCards.filter { $0.provider == provider }
             if provider == .grok, providerRows.isEmpty { return nil }
+            if provider == .google, providerCards.isEmpty { return nil }
             return DeckColumn(
                 provider: provider,
-                rows: sorted(providerRows, by: sortOrder, direction: direction)
+                rows: sorted(providerRows, by: sortOrder, direction: direction),
+                pageCards: providerCards
+            )
+        }
+    }
+
+    /// The usage page's own cards (issue #868), in the page's order.
+    static func pageCards(
+        state: DeckState,
+        thresholds: UsageThresholds = .default,
+        now: Date = Date(),
+        leadWindow: DeckLeadWindow = .lowest,
+        preferGeneralWeeklyHeadline: Bool = false
+    ) -> [DeckPageCardRow] {
+        buildCounter?.pageCards += 1
+        return state.pageCards.compactMap {
+            DeckPageCardRow.make(
+                $0, thresholds: thresholds, now: now, leadWindow: leadWindow,
+                prefersGeneralWeeklyHeadline: preferGeneralWeeklyHeadline
             )
         }
     }
@@ -1074,13 +1328,14 @@ public enum DeckBuilder {
         direction: DeckSortDirection = .ascending,
         thresholds: UsageThresholds = .default,
         now: Date = Date(),
-        preferModelWindowHeadline: Bool = false,
+        leadWindow: DeckLeadWindow = .lowest,
+        leadWindowOverrides: [String: DeckLeadWindow] = [:],
         preferGeneralWeeklyHeadline: Bool = false
     ) -> [DeckAccountRow] {
         sorted(
             rows(
                 state: state, thresholds: thresholds, now: now,
-                preferModelWindowHeadline: preferModelWindowHeadline,
+                leadWindow: leadWindow, leadWindowOverrides: leadWindowOverrides,
                 preferGeneralWeeklyHeadline: preferGeneralWeeklyHeadline
             ),
             by: sortOrder, direction: direction
@@ -1139,7 +1394,8 @@ public enum DeckBuilder {
         }
         return DeckWindow(
             scope: snapshot.scope,
-            title: windowTitle(for: snapshot.scope),
+            // Issue #866: an undocumented field's reading says so in its title.
+            title: windowTitle(for: snapshot.scope) + (snapshot.detail?.unconfirmed == true ? " (unconfirmed)" : ""),
             remainingPercent: remaining,
             resetsAt: resetDate,
             resetText: text,
@@ -1160,7 +1416,8 @@ public enum DeckBuilder {
             spendText: UsageScope.isSpend(snapshot.scope)
                 ? spendAmountText(snapshot.detail?.spend)
                 : nil,
-            idleRollforward: rollforward
+            idleRollforward: rollforward,
+            observedAt: observedDate
         )
     }
 
@@ -1168,15 +1425,39 @@ public enum DeckBuilder {
     /// meaningless for subscription users — hide it entirely.
     /// Issue #139: payload-stated amounts make the row meaningful again —
     /// "$0.00 of $500.00" tells the user a live extra-usage budget exists.
-    /// Issue #621: the same rule covers a window of a kind the deck has no
-    /// title for — Anthropic's payload carried a "nimbus_quill" limit at 0%
-    /// with no reset on every account for weeks. It reappears the moment the
-    /// provider states usage or a reset for it; known kinds are never hidden.
+    /// Issue #621: a window of a kind the deck has no title for hides under
+    /// the same rule — Anthropic's payload carried a "nimbus_quill" limit at
+    /// 0% with no reset on every account for weeks.
+    /// Issue #745 (Tim, 2026-10-08): a reset date alone no longer earns an
+    /// unknown kind a row — "iguana_necktie" arrived with an expiry date at
+    /// 0% used, and nobody can act on it. An unknown kind shows only once
+    /// the provider states real usage on it. Known kinds are never hidden;
+    /// spend keeps the #28/#139 rule, where a reset or dollars still count.
     static func isMeaninglessWindow(_ window: DeckWindow) -> Bool {
-        guard window.isSpend || !isKnownKind(window.scope) else { return false }
-        guard window.resetsAt == nil, window.spendText == nil else { return false }
+        if window.isSpend {
+            guard window.resetsAt == nil, window.spendText == nil else { return false }
+        } else if isKnownKind(window.scope) {
+            return false
+        }
         guard let remaining = window.remainingPercent else { return true } // unknown usage
         return remaining >= 100 // zero usage
+    }
+
+    /// Issue #728 (Tim, 2026-09-22): a Codex card shows the account weekly
+    /// as its main window and a general 5-hour window beneath it, nothing
+    /// else, unless a model-scoped window carries real usage. Codex reports
+    /// per-model windows (the "GPT-5.3-Codex-Spark" pair, "gpt-reserve")
+    /// that sat at 0% used on every account for two months and crowded the
+    /// expanded card with three "Starts on first use" rows Tim never acts
+    /// on. Codex ONLY: on a Claude card the model-scoped weekly is the
+    /// window that matters. The row returns the moment the provider states
+    /// usage for it, so nothing is silently lost.
+    static func isUnusedCodexModelWindow(_ window: DeckWindow, provider: DeckProvider?) -> Bool {
+        // CodeRabbit on PR #730: the daemon may spell the provider "openai";
+        // compare the mapped provider, never the raw string.
+        guard provider == .codex, windowRank(scope: window.scope) == 2 else { return false }
+        guard let remaining = window.remainingPercent else { return true }
+        return remaining >= 100
     }
 
     /// Whether the scope is of a kind the deck recognises, independent of
@@ -1292,18 +1573,10 @@ public enum DeckBuilder {
             let minutes = Int(interval.truncatingRemainder(dividingBy: 3_600) / 60)
             return minutes > 0 ? "Resets in \(hours) hr \(minutes) min" : "Resets in \(hours) hr"
         }
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
         // CodeRabbit (PR #138): honor an injected calendar's locale so tests
         // can pin en_US for deterministic weekday/month symbols. Production
         // passes .current, whose locale IS the user's locale — unchanged.
-        formatter.locale = calendar.locale
-        if interval < 7 * 86_400 {
-            formatter.dateFormat = "EEE h:mm a"
-        } else {
-            formatter.dateFormat = "MMM d"
-        }
+        let formatter = cachedFormatter(interval < 7 * 86_400 ? "EEE h:mm a" : "MMM d", calendar: calendar)
         return "Resets \(formatter.string(from: date))"
     }
 
@@ -1315,35 +1588,62 @@ public enum DeckBuilder {
     /// the ONLY place the zone renders — it must keep the abbreviation.
     public static func absoluteResetText(for date: Date?, calendar: Calendar = .current) -> String? {
         guard let date else { return nil }
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
         // Same locale injection as resetText (CodeRabbit, PR #138).
-        formatter.locale = calendar.locale
-        formatter.dateFormat = "EEE MMM d, h:mm a zzz"
-        return formatter.string(from: date)
+        return cachedFormatter("EEE MMM d, h:mm a zzz", calendar: calendar).string(from: date)
+    }
+
+    private struct FormatterKey: Hashable {
+        let format: String
+        let calendar: Calendar
+    }
+    private static let formatterLock = NSLock()
+    nonisolated(unsafe) private static var formatters: [FormatterKey: DateFormatter] = [:]
+
+    /// One DateFormatter per (format, calendar): building one per call cost
+    /// ~0.14 ms on every deck render. The calendar carries the time zone and
+    /// locale, so a zone or locale change keys a fresh formatter.
+    static func cachedFormatter(_ format: String, calendar: Calendar) -> DateFormatter {
+        formatterLock.withLock {
+            let key = FormatterKey(format: format, calendar: calendar)
+            if let formatter = formatters[key] { return formatter }
+            let formatter = DateFormatter()
+            formatter.calendar = calendar
+            formatter.timeZone = calendar.timeZone
+            formatter.locale = calendar.locale
+            formatter.dateFormat = format
+            formatters[key] = formatter
+            return formatter
+        }
     }
 }
 
 /// Lenient ISO-8601 parsing for the daemon's timestamp strings.
 public enum DeckDateParsing {
-    private static func makeFormatter(fractional: Bool) -> ISO8601DateFormatter {
+    // Built once and never mutated: constructing two per call was most of a
+    // deck render's cost (#752). Not annotated Sendable; a 32-task concurrent
+    // parse stress run in the #752 review returned no wrong results.
+    nonisolated(unsafe) private static let fractionalSeconds: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
-        if fractional {
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        }
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
-    }
+    }()
+    nonisolated(unsafe) private static let wholeSeconds = ISO8601DateFormatter()
 
     public static func date(from string: String?) -> Date? {
         guard let string, !string.isEmpty else { return nil }
-        if let date = makeFormatter(fractional: false).date(from: string) { return date }
-        if let date = makeFormatter(fractional: true).date(from: string) { return date }
+        if let date = iso8601(string) { return date }
         // Millisecond epoch (the daemon stores JS Date.now() in places).
         if let epoch = Double(string) {
             return Date(timeIntervalSince1970: epoch > 10_000_000_000 ? epoch / 1000 : epoch)
         }
         return nil
+    }
+
+    /// ISO-8601 with or without fractional seconds; no epoch fallback.
+    /// Fractional first: the daemon writes JS toISOString() timestamps, and
+    /// each format rejects the other's strings, so the order only costs time.
+    static func iso8601(_ string: String) -> Date? {
+        fractionalSeconds.date(from: string) ?? wholeSeconds.date(from: string)
     }
 }
 
@@ -1421,7 +1721,10 @@ public final class DeckPopoverModel: ObservableObject {
     static let layoutDefaultsKey = "modeldeck.popover.layout"
     static let sortDefaultsKey = "modeldeck.popover.sort"
     static let showEmailsDefaultsKey = "modeldeck.popover.showEmails"
+    /// The pre-#746 switch: read once for migration, never written again.
     static let preferModelWindowDefaultsKey = "modeldeck.popover.preferModelWindow"
+    static let leadWindowDefaultsKey = "modeldeck.popover.leadWindow"
+    static let leadWindowOverridesDefaultsKey = "modeldeck.popover.leadWindowOverrides"
     static let focusGeneralWeeklyDefaultsKey = "modeldeck.popover.focusGeneralWeekly"
     static let glassDefaultsKey = "modeldeck.popover.glass"
     static let hideZeroWeightDefaultsKey = "modeldeck.popover.hideZeroWeight"
@@ -1551,7 +1854,8 @@ public final class DeckPopoverModel: ObservableObject {
         staleness: (DeckAccountRow) -> DeckFreshness.CardStaleness?,
         cadenceNoticeVisible: Bool,
         healthChipProviders: [DeckProvider] = [],
-        updateBadgeVisible: Bool = false
+        updateBadgeVisible: Bool = false,
+        proxyCredentialBroken: (DeckAccountRow) -> Bool = { _ in false }
     ) {
         guard let presented = presentedWarning,
               !Self.liveWarningIDs(
@@ -1559,7 +1863,9 @@ public final class DeckPopoverModel: ObservableObject {
                   staleness: staleness,
                   cadenceNoticeVisible: cadenceNoticeVisible,
                   healthChipProviders: healthChipProviders,
-                  updateBadgeVisible: updateBadgeVisible
+                  updateBadgeVisible: updateBadgeVisible,
+                  proxyCredentialBroken: proxyCredentialBroken,
+                  weeklyGraphsOffered: usageAnalyticsDashboardURL != nil
               ).contains(presented)
         else { return }
         presentedWarning = nil
@@ -1583,12 +1889,22 @@ public final class DeckPopoverModel: ObservableObject {
     /// staged-update badge (the dismissed restart prompt), so its Restart
     /// popover is released when the badge goes — restart clicked, or the
     /// staged phase cleared.
+    /// Issue #542: `proxyCredentialBroken` mirrors the card's new
+    /// credential indicator. It rides a closure for the same reason
+    /// `staleness` does — the verdict needs the repair model and the deck's
+    /// routed-failure alerts, neither of which this model holds.
+    /// Issue #771: a card's "This week" graph is live while the card offers
+    /// one (`weeklyGraphOffer(for:isExpanded:)`): a weekly to draw, and
+    /// `weeklyGraphsOffered` (the analytics flag the daemon's history route
+    /// needs).
     public static func liveWarningIDs(
         rows: [DeckAccountRow],
         staleness: (DeckAccountRow) -> DeckFreshness.CardStaleness?,
         cadenceNoticeVisible: Bool,
         healthChipProviders: [DeckProvider] = [],
-        updateBadgeVisible: Bool = false
+        updateBadgeVisible: Bool = false,
+        proxyCredentialBroken: (DeckAccountRow) -> Bool = { _ in false },
+        weeklyGraphsOffered: Bool = true
     ) -> Set<DeckWarningID> {
         var live: Set<DeckWarningID> = [DeckWarningID(topic: .footerFreshness)]
         if cadenceNoticeVisible {
@@ -1612,6 +1928,12 @@ public final class DeckPopoverModel: ObservableObject {
             }
             if staleness(row) != nil {
                 live.insert(DeckWarningID(topic: .staleData, elementID: row.id))
+            }
+            if proxyCredentialBroken(row) {
+                live.insert(DeckWarningID(topic: .proxyCredential, elementID: row.id))
+            }
+            if weeklyGraphsOffered, WeeklyUsageGraph.window(for: row) != nil {
+                live.insert(DeckWarningID(topic: .weeklyGraph, elementID: row.id))
             }
         }
         return live
@@ -1709,7 +2031,13 @@ public final class DeckPopoverModel: ObservableObject {
         layout: DeckLayout,
         now: Date = Date()
     ) -> Bool {
-        let rows = DeckBuilder.rows(state: state, now: now)
+        isDeckEmpty(rows: DeckBuilder.rows(state: state, now: now), pageCards: DeckBuilder.pageCards(state: state, now: now), layout: layout)
+    }
+
+    nonisolated static func isDeckEmpty(rows: [DeckAccountRow], pageCards: [DeckPageCardRow], layout: DeckLayout) -> Bool {
+        // Issue #868 (#869 review): both layouts list the usage page's
+        // cards, so a Mac with only page cards is not empty.
+        if !pageCards.isEmpty { return false }
         switch layout {
         case .twoColumn: return rows.allSatisfy { $0.provider == nil }
         case .singleColumn: return rows.isEmpty
@@ -1718,7 +2046,8 @@ public final class DeckPopoverModel: ObservableObject {
 
     /// The view-facing form: emptiness in THIS model's current layout.
     public func isDeckEmpty(state: DeckState, now: Date = Date()) -> Bool {
-        Self.isDeckEmpty(state: state, layout: layout, now: now)
+        let cards = cards(for: state, now: now)
+        return Self.isDeckEmpty(rows: cards.rows, pageCards: cards.pageCards, layout: layout)
     }
 
     // MARK: - Menu bar pin (account percentage picker)
@@ -1750,6 +2079,19 @@ public final class DeckPopoverModel: ObservableObject {
     /// as `menuBarPinnedSetting`); the URL itself is derived from the
     /// daemon configuration via `UsageAnalytics.dashboardURL(base:)`.
     @Published public var usageAnalyticsDashboardURL: URL?
+
+    /// Issue #771: how a card offers its "This week" graph, or nil when it
+    /// offers none. The card asks this one question for everything about the
+    /// graph: whether it has one, which window it draws, and which number
+    /// opens it (the headline "% left" while collapsed; once expanded, the
+    /// graphed window's own row and no other). The analytics flag gates the
+    /// daemon's whole /api/usage/* family (404 while off, src/server.mjs),
+    /// history included, so with it off no card offers a graph that could
+    /// only fail to load.
+    public func weeklyGraphOffer(for row: DeckAccountRow, isExpanded: Bool) -> WeeklyUsageGraph.Offer? {
+        guard usageAnalyticsDashboardURL != nil, let window = WeeklyUsageGraph.window(for: row) else { return nil }
+        return WeeklyUsageGraph.Offer(window: window, trigger: isExpanded ? .row(scope: window.id) : .headline)
+    }
 
     /// Fired when a card's context menu picks a new pin value ("" = unpin,
     /// account id, or a follow-active sentinel). The app wires it to
@@ -1858,7 +2200,7 @@ public final class DeckPopoverModel: ObservableObject {
         state: DeckState?
     ) -> DeckAccount? {
         state?.accounts.first {
-            $0.id == accountID && DeckFreshness.signInRecovery(for: $0) != nil
+            $0.id == accountID && DeckFreshness.signInRecovery(for: $0, proxy: state?.proxy) != nil
         }
     }
 
@@ -1908,37 +2250,74 @@ public final class DeckPopoverModel: ObservableObject {
         didSet { defaults.set(showAccountEmails, forKey: Self.showEmailsDefaultsKey) }
     }
 
-    /// Tim directive 2026-08-02: Claude cards lead with the model-scoped
-    /// weekly window (the "Weekly · Fable" class) instead of the lowest
-    /// window — the 5-hour burst limit is noise for planning around the
-    /// model quota. DEFAULT OFF: today's lowest-remaining behavior stays
-    /// the default; this is the settings distinction Tim asked for. App-
-    /// local preference (UserDefaults, the #73 pattern); never synced to
-    /// the daemon. Cards without a measurable model-scoped window are
-    /// unaffected (the preference can never hide the only data a card has).
-    @Published public var preferModelWindowHeadline: Bool {
-        didSet { defaults.set(preferModelWindowHeadline, forKey: Self.preferModelWindowDefaultsKey) }
+    /// Issue #746 (Tim, 2026-10-08): which window Claude cards lead with,
+    /// deck-wide — Settings → General's "Claude cards lead with" picker.
+    /// Replaces the 2026-08-02 "lead with the model window" switch: Opus
+    /// 5.5 draws from the all-models weekly and Anthropic reports no
+    /// Opus-specific window, so the choice is a window CLASS. DEFAULT
+    /// `.lowest` (the original rule); an install that had the old switch
+    /// on starts at `.modelWeekly`, so nothing moves until the user picks.
+    /// App-local (UserDefaults, the #73 pattern), never synced to the
+    /// daemon. A card that doesn't report the chosen class keeps the
+    /// lowest-window pick (no preference can hide the only data a card has).
+    @Published public var leadWindow: DeckLeadWindow {
+        didSet {
+            defaults.set(leadWindow.rawValue, forKey: Self.leadWindowDefaultsKey)
+            onHealthBasisChange?(healthUsesGeneralWeekly)
+        }
+    }
+
+    /// Issue #746: per-card overrides of `leadWindow`, keyed by account id
+    /// (the card's context-menu "Lead With" picker). Absent = follow the
+    /// deck setting. App-local like the #319 manual hide list.
+    @Published public private(set) var leadWindowOverrides: [String: DeckLeadWindow] {
+        didSet {
+            defaults.set(
+                leadWindowOverrides.mapValues(\.rawValue),
+                forKey: Self.leadWindowOverridesDefaultsKey
+            )
+        }
+    }
+
+    public func leadWindowOverride(for accountID: String) -> DeckLeadWindow? {
+        leadWindowOverrides[accountID]
+    }
+
+    /// nil clears the override, so the card follows the deck setting again.
+    public func setLeadWindowOverride(_ choice: DeckLeadWindow?, for accountID: String) {
+        leadWindowOverrides[accountID] = choice
     }
 
     /// Issue #254 (Tim, 2026-08-05): the deck header's window toggle. ON =
     /// Claude cards headline "Weekly · all models"; OFF = whatever they
-    /// would otherwise show, so with `preferModelWindowHeadline` on (Tim's
-    /// state) the button is exactly the Fable ↔ Weekly switch he asked for,
-    /// and a default install's headline is unchanged either way. App-local
-    /// (UserDefaults, the #73 pattern), never synced to the daemon; it
-    /// persists across popover opens like every other view preference.
+    /// would otherwise show (`leadWindow`), so the button is the plain
+    /// "look at the weekly" switch Tim asked for, and a default install's
+    /// headline is unchanged either way. App-local (UserDefaults, the #73
+    /// pattern), never synced to the daemon; it persists across popover
+    /// opens like every other view preference.
     @Published public var focusGeneralWeeklyHeadline: Bool {
         didSet {
             defaults.set(focusGeneralWeeklyHeadline, forKey: Self.focusGeneralWeeklyDefaultsKey)
-            onGeneralWeeklyFocusChange?(focusGeneralWeeklyHeadline)
+            onHealthBasisChange?(healthUsesGeneralWeekly)
         }
     }
 
-    /// Issue #297: fired on every toggle flip so the app can mirror the
-    /// value into `MenuBarStatusModel.focusGeneralWeekly` — the health-mode
-    /// dot evaluates the same pool as the popover chip. App-local wiring
-    /// only; nothing here goes to the daemon.
-    public var onGeneralWeeklyFocusChange: ((Bool) -> Void)?
+    /// Issues #258/#297/#746: the pool the Availability Health chip and the
+    /// menu-bar health dot evaluate for Claude — the question the deck is
+    /// currently showing. The Fable pool only while the deck leads with the
+    /// model window and the header toggle is off; otherwise the all-models
+    /// weekly, which is also what the proxy routing weights drive on since
+    /// 2026-10-08 (decision 0044). Per-card overrides don't move it: the
+    /// chip is a column-level verdict.
+    public var healthUsesGeneralWeekly: Bool {
+        focusGeneralWeeklyHeadline || leadWindow != .modelWeekly
+    }
+
+    /// Issue #297: fired whenever `healthUsesGeneralWeekly` may have changed,
+    /// so the app can mirror it into `MenuBarStatusModel.focusGeneralWeekly`
+    /// — the health-mode dot evaluates the same pool as the popover chip.
+    /// App-local wiring only; nothing here goes to the daemon.
+    public var onHealthBasisChange: ((Bool) -> Void)?
 
     /// Issue #270: how opaque the deck's backing fill is. App-local
     /// (UserDefaults, the #73 pattern), never synced to the daemon — it is a
@@ -2403,11 +2782,7 @@ public final class DeckPopoverModel: ObservableObject {
     /// the glyph dishonest if this read the columns.
     public func isHidingAnyRow(state: DeckState, now: Date = Date()) -> Bool {
         guard hideShowEnabled else { return false }
-        return DeckBuilder.rows(
-            state: state, thresholds: thresholds, now: now,
-            preferModelWindowHeadline: preferModelWindowHeadline,
-            preferGeneralWeeklyHeadline: focusGeneralWeeklyHeadline
-        ).contains { isRowHidden($0, now: now) }
+        return rows(for: state, now: now).contains { isRowHidden($0, now: now) }
     }
 
     /// Applies the hide/show system to already-derived rows; identity when
@@ -2477,11 +2852,7 @@ public final class DeckPopoverModel: ObservableObject {
     /// callout. Symmetric by construction — the mode verdict ignores
     /// `hideShowEnabled` — so it reads the same before and after the flip.
     public func eyeToggleChangesNothingVisible(state: DeckState, now: Date = Date()) -> Bool {
-        !DeckBuilder.rows(
-            state: state, thresholds: thresholds, now: now,
-            preferModelWindowHeadline: preferModelWindowHeadline,
-            preferGeneralWeeklyHeadline: focusGeneralWeeklyHeadline
-        ).contains { hiddenUnderCurrentMode($0, now: now) }
+        !rows(for: state, now: now).contains { hiddenUnderCurrentMode($0, now: now) }
     }
 
     /// The presented callout's text, or nil while none is up. Transient,
@@ -2604,6 +2975,28 @@ public final class DeckPopoverModel: ObservableObject {
         )
     }
 
+    // MARK: GitHub star prompt (Tim, 2026-11-01)
+
+    /// True while the once-ever star line should render (see
+    /// `GitHubStarPrompt` for when it turns on).
+    @Published public private(set) var showsGitHubStarPrompt: Bool = false
+
+    /// Call once per deck open: counts the day and may turn the line on.
+    public func noteDeckOpenedForStarPrompt(
+        now: Date = Date(),
+        roll: () -> Int = { Int.random(in: 0..<GitHubStarPrompt.chancePerOpen) }
+    ) {
+        let prompt = GitHubStarPrompt(defaults: defaults)
+        prompt.deckOpened(now: now, roll: roll)
+        showsGitHubStarPrompt = prompt.isShowing
+    }
+
+    /// Star clicked or line dismissed: it never shows again.
+    public func finishGitHubStarPrompt() {
+        GitHubStarPrompt(defaults: defaults).finish()
+        showsGitHubStarPrompt = false
+    }
+
     /// Tim directive 2026-08-02: on each popover open, cards whose headline
     /// moved since the PREVIOUS open glow briefly — "what changed since I
     /// last looked" at a glance. Number animation is permitted only when its
@@ -2648,21 +3041,117 @@ public final class DeckPopoverModel: ObservableObject {
     /// the next refresh tick.
     public var onVerifiedState: ((DeckState) -> Void)?
 
+    // MARK: Codex profile move (issue #677)
+
+    /// The holders the move is waiting on, or nil when the deck says
+    /// nothing. Both the daemon's state field and a "Move now" answer reduce
+    /// to this: either the move is still waiting on these (possibly unnamed)
+    /// processes, or there is nothing to tell the user. An empty array is a
+    /// real waiting state with no names, not a quiet one.
+    @Published private var codexWaitingHolders: [String]?
+    /// True while the POST is in flight. The button is disabled and reads
+    /// "Moving…" for as long as this holds.
+    @Published public private(set) var isMovingCodexProfiles = false
+    /// The last "Move now" refusal or transport failure, shown after the
+    /// waiting sentence. One at a time: a new attempt clears it.
+    @Published private var codexMoveFailure: String?
+    /// The launch-scoped "Codex profiles moved." line, raised only by a
+    /// successful "Move now". Deliberately not persisted and never raised
+    /// from a `done` state read: the daemon reports `done` for the rest of
+    /// its life, and the deck has nothing left to say about it.
+    @Published public private(set) var codexProfilesMovedNoticeVisible = false
+    private var codexMovedNoticeDismissed = false
+
+    /// Adopt the daemon's report from a fresh `/api/state`. A read that lands
+    /// mid-move is ignored: it predates the answer the POST is about to give.
+    public func applyCodexProfilesMigration(_ migration: CodexProfilesMigration?) {
+        guard !isMovingCodexProfiles else { return }
+        switch migration?.status {
+        case .deferred:
+            codexWaitingHolders = migration?.holders ?? []
+        case .done, nil:
+            codexWaitingHolders = nil
+            codexMoveFailure = nil
+        }
+    }
+
+    /// The header's one gray line, or nil when the deck stays quiet.
+    public var codexProfilesMigrationLine: String? {
+        guard let codexWaitingHolders else { return nil }
+        let sentence = CodexProfilesMigrationCopy.waitingSentence(holders: codexWaitingHolders)
+        guard let codexMoveFailure else { return sentence }
+        return "\(sentence) \(codexMoveFailure)"
+    }
+
+    /// Whether the "Move now" button renders at all. It needs a line to sit
+    /// beside and a client to call.
+    public var canMoveCodexProfiles: Bool {
+        codexWaitingHolders != nil && codexMigrator != nil
+    }
+
+    /// The button's title: it says what it is doing while it does it.
+    public var codexProfilesMoveTitle: String {
+        isMovingCodexProfiles
+            ? CodexProfilesMigrationCopy.movingTitle
+            : CodexProfilesMigrationCopy.moveNowTitle
+    }
+
+    /// Run the move now. One attempt at a time; the daemon is the authority
+    /// on what happened, so every branch here just adopts its answer.
+    public func moveCodexProfilesNow() async {
+        guard let codexMigrator, codexWaitingHolders != nil, !isMovingCodexProfiles else { return }
+        isMovingCodexProfiles = true
+        codexMoveFailure = nil
+        defer { isMovingCodexProfiles = false }
+        do {
+            switch try await codexMigrator.migrateCodexProfiles() {
+            case .moved:
+                codexWaitingHolders = nil
+                if !codexMovedNoticeDismissed { codexProfilesMovedNoticeVisible = true }
+            case .deferred(let holders):
+                codexWaitingHolders = holders
+            case .notNeeded:
+                codexWaitingHolders = nil
+            }
+        } catch {
+            // The line stays: the move is still waiting, and the reason
+            // belongs next to the thing it failed to do.
+            codexMoveFailure = CodexProfilesMigrationCopy.failure(error.localizedDescription)
+        }
+    }
+
+    /// Dismiss the moved notice for this launch. It never comes back, the
+    /// same shape as the #269 background-service notice.
+    public func dismissCodexProfilesMovedNotice() {
+        codexProfilesMovedNoticeVisible = false
+        codexMovedNoticeDismissed = true
+    }
+
     public var thresholds: UsageThresholds
     private let defaults: UserDefaults
     private let activator: (any AccountActivating)?
     private let stateProvider: (any DeckStateProviding)?
+    /// Issue #677: nil leaves the waiting line readable with no action, the
+    /// honest state for a build with no daemon connection.
+    private let codexMigrator: (any CodexProfilesMigrating)?
+    /// Issue #771: the cards' "This week" graphs, read when one opens. Held
+    /// here because every card already observes this model.
+    public let weeklyGraph: WeeklyUsageGraphModel
 
     public init(
         thresholds: UsageThresholds = .default,
         defaults: UserDefaults = .standard,
         activator: (any AccountActivating)? = nil,
-        stateProvider: (any DeckStateProviding)? = nil
+        stateProvider: (any DeckStateProviding)? = nil,
+        codexMigrator: (any CodexProfilesMigrating)? = nil,
+        historyProvider: (any UsageHistoryProviding)? = nil
     ) {
         self.thresholds = thresholds
         self.defaults = defaults
         self.activator = activator
         self.stateProvider = stateProvider
+        self.codexMigrator = codexMigrator
+        self.weeklyGraph = WeeklyUsageGraphModel(provider: historyProvider)
         self.changeTracker = DeckChangeTracker(defaults: defaults)
         self.layout = defaults.string(forKey: Self.layoutDefaultsKey)
             .flatMap(DeckLayout.init(rawValue:)) ?? .twoColumn
@@ -2679,8 +3168,15 @@ public final class DeckPopoverModel: ObservableObject {
         )
         // Absent key reads false — the issue #73 default-off requirement.
         self.showAccountEmails = defaults.bool(forKey: Self.showEmailsDefaultsKey)
-        // Absent key reads false — today's lowest-remaining default.
-        self.preferModelWindowHeadline = defaults.bool(forKey: Self.preferModelWindowDefaultsKey)
+        // Issue #746: an absent key reads the pre-#746 switch, so an install
+        // that led with the model window keeps doing so until the user
+        // picks; a fresh install reads "Lowest window".
+        self.leadWindow = defaults.string(forKey: Self.leadWindowDefaultsKey)
+            .flatMap(DeckLeadWindow.init(rawValue:))
+            ?? (defaults.bool(forKey: Self.preferModelWindowDefaultsKey) ? .modelWeekly : .lowest)
+        self.leadWindowOverrides = (
+            defaults.dictionary(forKey: Self.leadWindowOverridesDefaultsKey) as? [String: String] ?? [:]
+        ).compactMapValues(DeckLeadWindow.init(rawValue:))
         // Absent key reads false — the header toggle starts off, so a fresh
         // install's headline is whatever it was before issue #254.
         self.focusGeneralWeeklyHeadline = defaults.bool(forKey: Self.focusGeneralWeeklyDefaultsKey)
@@ -2761,6 +3257,11 @@ public final class DeckPopoverModel: ObservableObject {
             (defaults.stringArray(forKey: Self.dismissedHeaderNoticesDefaultsKey) ?? [])
                 .compactMap(DeckHeaderNotice.init(rawValue:))
         )
+        // App launch counts as a usage day for the star prompt, so a user
+        // who keeps the deck closed still accrues days while it runs.
+        let starPrompt = GitHubStarPrompt(defaults: defaults)
+        starPrompt.recordUsageDay()
+        self.showsGitHubStarPrompt = starPrompt.isShowing
     }
 
     public func isExpanded(_ accountID: String) -> Bool {
@@ -2777,13 +3278,7 @@ public final class DeckPopoverModel: ObservableObject {
             usageChangesByAccount = [:]
             return
         }
-        usageChangesByAccount = changeTracker.capture(
-            rows: DeckBuilder.rows(
-                state: state, thresholds: thresholds, now: now,
-                preferModelWindowHeadline: preferModelWindowHeadline,
-                preferGeneralWeeklyHeadline: focusGeneralWeeklyHeadline
-            )
-        )
+        usageChangesByAccount = changeTracker.capture(rows: rows(for: state, now: now))
         usageCaptureGeneration += 1
     }
 
@@ -2801,11 +3296,8 @@ public final class DeckPopoverModel: ObservableObject {
 
     /// Two-column mode content.
     public func columns(for state: DeckState, now: Date = Date()) -> [DeckColumn] {
-        DeckBuilder.columns(
-            state: state, sortOrder: sortOrder, direction: sortDirection, thresholds: thresholds, now: now,
-            preferModelWindowHeadline: preferModelWindowHeadline,
-            preferGeneralWeeklyHeadline: focusGeneralWeeklyHeadline
-        )
+        let cards = cards(for: state, now: now)
+        return DeckBuilder.columns(rows: cards.rows, pageCards: cards.pageCards, sortOrder: sortOrder, direction: sortDirection)
         .map { column in
             // Issue #315/#319: filter LAST, after the activation override,
             // and remember how many rows it removed so the header count can
@@ -2815,7 +3307,8 @@ public final class DeckPopoverModel: ObservableObject {
             return DeckColumn(
                 provider: column.provider,
                 rows: visible,
-                hiddenAccountCount: rows.count - visible.count
+                hiddenAccountCount: rows.count - visible.count,
+                pageCards: column.pageCards
             )
         }
     }
@@ -2824,15 +3317,66 @@ public final class DeckPopoverModel: ObservableObject {
     public func interleavedRows(for state: DeckState, now: Date = Date()) -> [DeckAccountRow] {
         applyingHideShowFilter(
             applyingActivation(
-                DeckBuilder.interleavedRows(
-                    state: state, sortOrder: sortOrder, direction: sortDirection, thresholds: thresholds, now: now,
-                    preferModelWindowHeadline: preferModelWindowHeadline,
-                    preferGeneralWeeklyHeadline: focusGeneralWeeklyHeadline
-                )
+                DeckBuilder.sorted(rows(for: state, now: now), by: sortOrder, direction: sortDirection)
             ),
             now: now
         )
     }
+
+    /// Every card for this state, built once per state, settings and minute.
+    /// One render reads the rows up to seven times (width, emptiness,
+    /// columns, eye, footer), and each build parses every usage timestamp;
+    /// rebuilding per read made clicks lag. Within the minute, time-based
+    /// copy ("Resets in", the "Week reset at" rollover line) can trail the
+    /// clock by under a minute, but a shown window's reset passing always
+    /// rebuilds, so its percent, colour and hide verdict flip on time.
+    /// The usage page's own cards (#868) are built and kept with them.
+    func cards(for state: DeckState, now: Date) -> DeckCards {
+        let minute = (now.timeIntervalSince1970 / 60).rounded(.down)
+        let key = CardsKey(
+            state: state, thresholds: thresholds, leadWindow: leadWindow,
+            leadWindowOverrides: leadWindowOverrides,
+            preferGeneralWeeklyHeadline: focusGeneralWeeklyHeadline,
+            minute: Int(minute)
+        )
+        if let cardsCache, cardsCache.key == key, now < cardsCache.validUntil { return cardsCache.cards }
+        let cards = DeckCards(
+            rows: DeckBuilder.rows(
+                state: state, thresholds: thresholds, now: now,
+                leadWindow: leadWindow, leadWindowOverrides: leadWindowOverrides,
+                preferGeneralWeeklyHeadline: focusGeneralWeeklyHeadline
+            ),
+            pageCards: DeckBuilder.pageCards(
+                state: state, thresholds: thresholds, now: now, leadWindow: leadWindow,
+                preferGeneralWeeklyHeadline: focusGeneralWeeklyHeadline
+            )
+        )
+        let nextMinute = Date(timeIntervalSince1970: (minute + 1) * 60)
+        let windows = cards.rows.flatMap(\.windows) + cards.pageCards.flatMap(\.windows)
+        let nextReset = windows.compactMap(\.resetsAt).filter { $0 > now }.min()
+        cardsCache = (key, cards, min(nextReset ?? nextMinute, nextMinute))
+        return cards
+    }
+
+    func rows(for state: DeckState, now: Date) -> [DeckAccountRow] {
+        cards(for: state, now: now).rows
+    }
+
+    struct DeckCards {
+        let rows: [DeckAccountRow]
+        let pageCards: [DeckPageCardRow]
+    }
+
+    private struct CardsKey: Equatable {
+        let state: DeckState
+        let thresholds: UsageThresholds
+        let leadWindow: DeckLeadWindow
+        let leadWindowOverrides: [String: DeckLeadWindow]
+        let preferGeneralWeeklyHeadline: Bool
+        let minute: Int
+    }
+
+    private var cardsCache: (key: CardsKey, cards: DeckCards, validUntil: Date)?
 
     // MARK: - Activate (issue #6)
 
@@ -2978,7 +3522,7 @@ public final class DeckPopoverModel: ObservableObject {
     /// The daemon's verbatim guidance when activation hit the clobber guard
     /// (`code: "active-link-blocked"`), nil for every other failure.
     nonisolated static func blockedGuidance(for error: Error) -> String? {
-        guard case DaemonClientError.daemonCodedError(let message, let code, _) = error,
+        guard case DaemonClientError.daemonCodedError(let message, let code, _, _) = error,
               code == DaemonClientError.activeLinkBlockedCode
         else { return nil }
         return message
@@ -3035,7 +3579,7 @@ public final class DeckPopoverModel: ObservableObject {
         case DeckActivationError.verificationFailed:
             return "Switch not confirmed — the daemon still reports the previous subscription."
         case DaemonClientError.daemonError(let message, _),
-             DaemonClientError.daemonCodedError(let message, _, _):
+             DaemonClientError.daemonCodedError(let message, _, _, _):
             return "Couldn't activate: \(message)"
         default:
             return "Couldn't activate: \(error.localizedDescription)"

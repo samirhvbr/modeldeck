@@ -60,8 +60,40 @@ public enum ProxyRelogin {
     /// quiet menu item, because a working account does not need a button
     /// telling it to sign in again.
     public static func credentialIsBroken(_ account: DeckAccount) -> Bool {
-        account.proxyCredential?.lowercased() == "error"
+        account.proxyCredential?.lowercased() == "error" && !credentialIsOverloaded(account)
     }
+
+    // MARK: - Provider overload (issue #714)
+    //
+    // 2026-09-20: the proxy marked codex/LoanMeld unavailable because the
+    // provider answered `server_is_overloaded` — a provider-side outage, not a
+    // dead refresh token — and the card said "Proxy sign-in expired". Signing
+    // in again fixes nothing here, so the sentence and the promoted repair
+    // are reserved for a login the proxy actually lost.
+
+    /// Whether the proxy's `error` verdict is a provider overload or temporary
+    /// unavailability rather than a lost login. Matched on the proxy's own
+    /// status message; an empty detail stays a dead login (the #542 shape).
+    public static func credentialIsOverloaded(_ account: DeckAccount) -> Bool {
+        guard account.proxyCredential?.lowercased() == "error" else { return false }
+        return detailIsProviderOverload(account.proxyCredentialDetail)
+    }
+
+    public static func detailIsProviderOverload(_ detail: String?) -> Bool {
+        guard let detail = detail?.lowercased(), !detail.isEmpty else { return false }
+        if detail.contains("invalid_grant") || detail.contains("refresh token") { return false }
+        return detail.contains("overloaded")
+            || detail.contains("service_unavailable")
+            || detail.contains("try again later")
+    }
+
+    public static let overloadedText = "Provider overloaded · proxy retrying"
+
+    /// The popover's second line for an overloaded member: what is happening
+    /// and why no browser sign-in is offered.
+    public static let overloadedExplanation =
+        "The provider turned the proxy's requests away as overloaded. The proxy keeps retrying "
+            + "on its own; signing in again would not help."
 
     // MARK: - Wire evidence (issue #515)
     //
@@ -94,20 +126,27 @@ public enum ProxyRelogin {
         return "last \(alert.consecutiveFailures) \(request) failed\(status)"
     }
 
-    /// Wire evidence outranks the recorded credential — with one exception: a
-    /// BENCHED member is not broken, and signing in again would not un-bench
-    /// it (the same reason `credentialText` refuses to dress it up).
+    /// A benched or resting member needs no sign-in repair, even if a routed
+    /// failure streak remains. Signing in cannot lift either restriction.
     public static func credentialIsBroken(
         _ account: DeckAccount,
         routedFailures alert: MemberBlackoutAlert?
     ) -> Bool {
         if credentialIsBroken(account) { return true }
+        // Issue #714 (CodeRabbit, PR #715): the proxy's own verdict is an
+        // overload, so a routed-failure streak is the same incident and
+        // must not promote a sign-in repair either.
+        if credentialIsOverloaded(account) { return false }
         // Issue #539: the daemon says this member was signed in again after
         // the last failure in the streak. The streak still stands as measured
         // evidence — the banner stays up, softened — but there is nothing to
         // fix, so it promotes no repair on either surface.
-        guard let alert, !alert.isRepairedPending else { return false }
-        return account.proxyCredential?.lowercased() != "disabled"
+        // Issue #572: an overload-class streak gets the same demotion — the
+        // provider was overloaded, the credential is fine, and signing in
+        // again would fix nothing.
+        guard let alert, !alert.isRepairedPending, !alert.isTransient else { return false }
+        let credential = account.proxyCredential?.lowercased()
+        return credential != "disabled" && credential != "resting"
     }
 
     /// Issue #539: a settled sign-in outcome recorded BEFORE the credential
@@ -131,17 +170,16 @@ public enum ProxyRelogin {
     }
 
     /// The daemon's instants, with and without fractional seconds — the same
-    /// two-formatter shape `ModelDropAlert.parseTimestamp` uses.
+    /// shared parse `ModelDropAlert.parseTimestamp` uses.
     static func instant(_ iso: String) -> Date? {
-        let withFraction = ISO8601DateFormatter()
-        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return withFraction.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
+        DeckDateParsing.iso8601(iso)
     }
 
     /// The row's honest one-liner about a non-ok credential, or nil.
     public static func credentialText(for account: DeckAccount) -> String? {
         switch account.proxyCredential?.lowercased() {
         case "error":
+            if credentialIsOverloaded(account) { return overloadedText }
             guard let detail = account.proxyCredentialDetail, !detail.isEmpty else {
                 return "Proxy sign-in expired"
             }
@@ -150,6 +188,11 @@ public enum ProxyRelogin {
             // Benched is not broken, and signing in again would not un-bench
             // it — say what it is instead of offering the wrong remedy.
             return "Benched in the proxy pool"
+        case "resting":
+            guard let detail = account.proxyCredentialDetail, let retryAt = instant(detail) else {
+                return "Rate limited · resting"
+            }
+            return "Rate limited · back at \(DateFormatter.localizedString(from: retryAt, dateStyle: .none, timeStyle: .short))"
         default:
             return nil
         }
@@ -162,6 +205,9 @@ public enum ProxyRelogin {
         for account: DeckAccount,
         routedFailures alert: MemberBlackoutAlert?
     ) -> String? {
+        if account.proxyCredential?.lowercased() == "resting" {
+            return credentialText(for: account)
+        }
         // Issue #539: the Settings row speaks the same soft sentence the deck
         // banner does rather than going quiet — one daemon answer, two
         // surfaces. Text only; the repair is not promoted here either.
@@ -209,11 +255,41 @@ public enum ProxyRelogin {
             + "Nothing changes until you finish it in the browser."
     }
 
-    public static let startingText = "Asking the proxy to start a sign-in…"
-    public static let awaitingBrowserText = "Finish the sign-in in your browser…"
-    public static let succeededText =
-        "Signed in again. The proxy is using this subscription once more."
-    public static let cancelledText = "Sign-in stopped. Nothing changed."
+    // Issue #542 — the repair names its target. On 2026-08-19 the deck said
+    // "Finish the sign-in in your browser…" with a Stop beside it, and with 7
+    // Claude and 4 Codex subscriptions on the deck Tim could not tell WHICH
+    // browser sign-in he was finishing. These are built once, in
+    // `presentation(for:routedFailures:)` and `settle`, so the banner, the
+    // Settings row, and the card's popover all say the same sentence.
+
+    /// This account's provider in display form ("Claude"), or nil when the
+    /// daemon named a provider this build does not know — the sentences then
+    /// drop the provider rather than guess it.
+    public static func providerName(for account: DeckAccount) -> String? {
+        DeckProvider.from(account.provider)?.displayName
+    }
+
+    public static func startingText(label: String, providerName: String?) -> String {
+        guard let providerName else { return "Asking the proxy to start a sign-in for \(label)…" }
+        return "Asking the proxy to start the \(providerName) sign-in for \(label)…"
+    }
+
+    public static func awaitingBrowserText(label: String, providerName: String?) -> String {
+        guard let providerName else { return "Finish the sign-in for \(label) in your browser…" }
+        return "Finish the \(providerName) sign-in for \(label) in your browser…"
+    }
+
+    public static func succeededText(label: String, providerName: String?) -> String {
+        guard let providerName else {
+            return "Signed in \(label) again. The proxy is using this subscription once more."
+        }
+        return "Signed in \(label) again. The proxy is using this \(providerName) subscription once more."
+    }
+
+    public static func cancelledText(label: String, providerName: String?) -> String {
+        "Sign-in for \(target(label: label, providerName: providerName)) stopped. Nothing changed."
+    }
+
     public static let cancelTooltip =
         "Stop the sign-in. The proxy drops it too, so nothing keeps waiting."
     public static let browserOpenFailedText =
@@ -224,15 +300,82 @@ public enum ProxyRelogin {
     public static let failedFallbackText =
         "The sign-in did not complete. Try again."
 
-    public static func settledText(phase: Phase, detail: String?) -> String? {
+    /// The failure sentence names the subscription and then gets out of the
+    /// way: the daemon's own detail is the only thing that says WHAT failed,
+    /// so it rides verbatim after the target, never paraphrased.
+    public static func failedText(
+        detail: String?,
+        label: String,
+        providerName: String?
+    ) -> String {
+        let target = target(label: label, providerName: providerName)
+        guard let detail, !detail.isEmpty else { return "\(target): \(failedFallbackText)" }
+        return "\(target): \(detail)"
+    }
+
+    public static func settledText(
+        phase: Phase,
+        detail: String?,
+        label: String,
+        providerName: String?
+    ) -> String? {
         switch phase {
-        case .succeeded: return succeededText
-        case .cancelled: return cancelledText
-        case .failed:
-            guard let detail, !detail.isEmpty else { return failedFallbackText }
-            return detail
+        case .succeeded: return succeededText(label: label, providerName: providerName)
+        case .cancelled: return cancelledText(label: label, providerName: providerName)
+        case .failed: return failedText(detail: detail, label: label, providerName: providerName)
         default: return nil
         }
+    }
+
+    // MARK: - The card indicator (issue #542)
+    //
+    // Tim, 2026-09-17: a Claude account's refresh token expired, the proxy
+    // marked the credential dead and stopped routing to it BEFORE any request
+    // failed — so no routed-failure streak, no banner — and the card just
+    // showed "100% left · ⑂ 0". Only Settings → Subscriptions said anything.
+    // The card now carries the same verdict, derived from the same
+    // presentation, so it cannot reach a calmer conclusion than Settings.
+
+    /// What the deck card renders, or nil for a card that shows nothing new.
+    /// The verdict is the presentation's own — the SAME one the pool banner
+    /// and the Settings row read — so the card can never be calmer than
+    /// they are. Benched, resting (#634), repaired-pending (#539) and
+    /// transient-overload (#572) members all land on nil here, because
+    /// `credentialIsBroken` already ruled them out.
+    public static func cardIndicator(
+        _ presentation: ProxyReloginRowPresentation?
+    ) -> ProxyReloginRowPresentation? {
+        guard let presentation,
+              presentation.credentialIsBroken || presentation.credentialIsOverloaded
+        else { return nil }
+        return presentation
+    }
+
+    /// "Click AI (Claude)" — the account with its provider, which is the
+    /// whole point: a roster of 11 subscriptions needs both to be findable.
+    public static func target(label: String, providerName: String?) -> String {
+        guard let providerName else { return label }
+        return "\(label) (\(providerName))"
+    }
+
+    /// The indicator's lead phrase. A recorded `error` is the PROXY's own
+    /// verdict that the sign-in expired; a routed-failure streak (#515) on a
+    /// still-"ok" credential only proves it is not working, so it does not
+    /// borrow the stronger claim.
+    public static func indicatorLead(for account: DeckAccount) -> String {
+        if credentialIsOverloaded(account) { return "Provider overloaded" }
+        return credentialIsBroken(account) ? "Proxy sign-in expired" : "Proxy sign-in not working"
+    }
+
+    /// What VoiceOver hears on the card's glyph — the account, its provider,
+    /// and the state, since a `key.slash` says none of the three.
+    public static func indicatorAccessibilityLabel(
+        for account: DeckAccount,
+        presentation: ProxyReloginRowPresentation
+    ) -> String {
+        if case .running(let text, _) = presentation.display { return text }
+        let state = presentation.credentialText ?? indicatorLead(for: account)
+        return "\(target(label: account.label, providerName: providerName(for: account))): \(state)"
     }
 }
 
@@ -269,10 +412,19 @@ public struct ProxyReloginRowPresentation: Equatable, Sendable {
     /// reads this instead of re-deriving from the account, so the deck banner
     /// and the Settings row can never reach opposite conclusions.
     public var credentialIsBroken: Bool
+    /// Issue #714: the proxy's `error` is a provider overload, not a lost
+    /// login. The card still shows the glyph; nothing promotes the repair.
+    public var credentialIsOverloaded: Bool
 
-    public init(credentialText: String?, display: Display, credentialIsBroken: Bool = false) {
+    public init(
+        credentialText: String?,
+        display: Display,
+        credentialIsBroken: Bool = false,
+        credentialIsOverloaded: Bool = false
+    ) {
         self.credentialText = credentialText
         self.display = display
+        self.credentialIsOverloaded = credentialIsOverloaded
         self.credentialIsBroken = credentialIsBroken
     }
 }
@@ -352,14 +504,21 @@ public final class ProxyReloginModel: ObservableObject {
         )
         let display: ProxyReloginRowPresentation.Display
         if let phase, phase.isRunning {
+            // Issue #542: built HERE, once, so the banner, the Settings row
+            // and the card's popover cannot grow three versions of it.
+            let provider = ProxyRelogin.providerName(for: account)
             display = .running(
-                text: phase == .starting ? ProxyRelogin.startingText : ProxyRelogin.awaitingBrowserText,
+                text: phase == .starting
+                    ? ProxyRelogin.startingText(label: account.label, providerName: provider)
+                    : ProxyRelogin.awaitingBrowserText(label: account.label, providerName: provider),
                 canCancel: phase == .awaitingBrowser
             )
         } else if let error, !staleOutcome {
             display = .error(error)
         } else if let note, !staleOutcome {
             display = .note(note)
+        } else if account.proxyCredential?.lowercased() == "resting" {
+            display = .quiet
         } else if let reason = ProxyRelogin.unavailableReason(for: account) {
             display = .unavailable(reason: reason)
         } else if ProxyRelogin.isAvailable(for: account) {
@@ -372,7 +531,8 @@ public final class ProxyReloginModel: ObservableObject {
         return ProxyReloginRowPresentation(
             credentialText: credential,
             display: display,
-            credentialIsBroken: isBroken
+            credentialIsBroken: isBroken,
+            credentialIsOverloaded: ProxyRelogin.credentialIsOverloaded(account)
         )
     }
 
@@ -415,9 +575,9 @@ public final class ProxyReloginModel: ObservableObject {
                     return
                 }
                 if phase.isSettled {
-                    self.settle(accountID: accountID, phase: phase, detail: started.detail)
+                    self.settle(account: account, phase: phase, detail: started.detail)
                 } else {
-                    await self.poll(accountID: accountID, generation: generation)
+                    await self.poll(account: account, generation: generation)
                 }
             } catch is CancellationError {
                 return // cancel() already wrote the honest note
@@ -425,8 +585,14 @@ public final class ProxyReloginModel: ObservableObject {
                 guard self.isCurrent(accountID, generation) else { return }
                 self.phases[accountID] = nil
                 // 409 (no key / already running) and 502 land here with the
-                // daemon's sanitized sentence.
-                self.errors[accountID] = SettingsSyncModel.message(for: error)
+                // daemon's sanitized sentence. Issue #784: the remote-role
+                // refusal is the daemon's stated reason, not a failure.
+                let message = SettingsSyncModel.message(for: error)
+                if ProxyRoleCopy.isRemoteRefusal(error) {
+                    self.notes[accountID] = message
+                } else {
+                    self.errors[accountID] = message
+                }
                 self.outcomeAt[accountID] = self.now()
             }
             guard self.generations[accountID] == generation else { return }
@@ -439,7 +605,10 @@ public final class ProxyReloginModel: ObservableObject {
         generations[accountID] == generation && phases[accountID] != nil
     }
 
-    private func poll(accountID: String, generation: Int?) async {
+    /// Issue #542: the ACCOUNT rides through the flow, not just its id — the
+    /// settled sentence names the subscription it belongs to.
+    private func poll(account: DeckAccount, generation: Int?) async {
+        let accountID = account.id
         while true {
             do { try await sleep(pollInterval) } catch { return }
             guard isCurrent(accountID, generation) else { return }
@@ -456,19 +625,34 @@ public final class ProxyReloginModel: ObservableObject {
                 return
             }
             guard isCurrent(accountID, generation) else { return }
+            // Issue #784: the role moved to remote mid-attempt. The daemon
+            // set this Mac's repair aside and answers `idle` from now on, so
+            // the poll would never settle; say why, calmly, and stop.
+            if state.code == ProxyRoleCopy.remoteRefusalCode {
+                phases[accountID] = nil
+                notes[accountID] = state.reason ?? ProxyRoleCopy.remoteReason
+                outcomeAt[accountID] = now()
+                return
+            }
             let phase = ProxyRelogin.Phase(daemon: state.phase)
             if phase.isSettled {
-                settle(accountID: accountID, phase: phase, detail: state.detail)
+                settle(account: account, phase: phase, detail: state.detail)
                 return
             }
             phases[accountID] = phase
         }
     }
 
-    private func settle(accountID: String, phase: ProxyRelogin.Phase, detail: String?) {
+    private func settle(account: DeckAccount, phase: ProxyRelogin.Phase, detail: String?) {
+        let accountID = account.id
         phases[accountID] = nil
         outcomeAt[accountID] = now()
-        let text = ProxyRelogin.settledText(phase: phase, detail: detail)
+        let text = ProxyRelogin.settledText(
+            phase: phase,
+            detail: detail,
+            label: account.label,
+            providerName: ProxyRelogin.providerName(for: account)
+        )
         if phase == .failed {
             errors[accountID] = text
         } else {
@@ -479,7 +663,11 @@ public final class ProxyReloginModel: ObservableObject {
     /// Stop the sign-in. The daemon asks the PROXY to drop its own pending
     /// session, so this genuinely stops the flow rather than only stopping
     /// our watching of it.
-    public func cancel(accountID: String) {
+    ///
+    /// Issue #542: takes the ACCOUNT, like `poll` and `settle` — the stopped
+    /// sentence names the subscription it stopped.
+    public func cancel(account: DeckAccount) {
+        let accountID = account.id
         guard phases[accountID]?.isRunning == true else { return }
         // Invalidate BEFORE cancelling so a task already past its await
         // cannot overwrite the stopped state (the ProxyPoolModel lesson).
@@ -487,7 +675,10 @@ public final class ProxyReloginModel: ObservableObject {
         let generation = generations[accountID]
         tasks.removeValue(forKey: accountID)?.cancel()
         phases[accountID] = nil
-        notes[accountID] = ProxyRelogin.cancelledText
+        notes[accountID] = ProxyRelogin.cancelledText(
+            label: account.label,
+            providerName: ProxyRelogin.providerName(for: account)
+        )
         outcomeAt[accountID] = now()
         Task { [weak self] in
             guard let self else { return }

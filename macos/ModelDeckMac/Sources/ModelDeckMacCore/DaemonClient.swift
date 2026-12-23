@@ -54,7 +54,7 @@ public enum DaemonClientError: Error, Equatable, Sendable {
     /// machine-readable `code` (issue #55: the activation clobber-guard
     /// refusal ships `code: "active-link-blocked"` so the UI can render the
     /// daemon's guidance prominently rather than as a generic failure).
-    case daemonCodedError(message: String, code: String, status: Int)
+    case daemonCodedError(message: String, code: String, status: Int, profile: ExistingProfileSummary? = nil)
 }
 
 public extension DaemonClientError {
@@ -71,7 +71,7 @@ extension DaemonClientError: LocalizedError {
             return "The daemon returned HTTP \(code)."
         case .daemonError(let message, _):
             return message
-        case .daemonCodedError(let message, _, _):
+        case .daemonCodedError(let message, _, _, _):
             return message
         }
     }
@@ -149,15 +149,27 @@ public struct DaemonClient: Sendable {
         try await get("/api/health")
     }
 
+    /// Issue #678: `GET /api/health` under an explicit request timeout, for
+    /// the post-update restart poll (1 s). The default `health()` keeps the
+    /// 5 s the #660 busy/down distinction depends on.
+    public func health(timeout: TimeInterval) async throws -> DaemonHealth {
+        try await get("/api/health", timeout: timeout)
+    }
+
+    /// Issue #660: the data reads get room for a daemon that is alive but
+    /// slow (state reads of 4–36 s were measured live, #658); `/api/health`
+    /// keeps the short default so "slow" and "down" stay distinguishable.
+    static let dataReadTimeout: TimeInterval = 60
+
     /// `GET /api/state` — accounts + latest usage snapshots.
     public func state() async throws -> DeckState {
-        try await get("/api/state")
+        try await get("/api/state", timeout: Self.dataReadTimeout)
     }
 
     /// `GET /api/capacity/worst` — the daemon's own worst-remaining
     /// evaluation (issue #45: primary source for the menu bar icon).
     public func worstCapacity() async throws -> CapacityWorstReport {
-        try await get("/api/capacity/worst")
+        try await get("/api/capacity/worst", timeout: Self.dataReadTimeout)
     }
 
     /// `GET /api/usage/exhaustion-forecast` — the daemon's reset-aware
@@ -165,7 +177,45 @@ public struct DaemonClient: Sendable {
     /// #497). Decision 0034: this endpoint is the app's ONLY source of a dry
     /// time; nothing here inspects live harness state.
     public func exhaustionForecast() async throws -> ExhaustionForecast {
-        try await get("/api/usage/exhaustion-forecast")
+        try await get("/api/usage/exhaustion-forecast", timeout: Self.dataReadTimeout)
+    }
+
+    /// `GET /api/usage/history` — one window's stored readings, an hour per
+    /// row, for issue #771's weekly graph. A plain read like `/api/state`, so
+    /// no session token. Values are percent-encoded by hand for the reason
+    /// `grokCandidateURL` gives: a literal `+` reaches the daemon's
+    /// `URLSearchParams` as a space.
+    public func usageHistory(
+        accountID: String,
+        scope: String,
+        since: Date,
+        until: Date
+    ) async throws -> [UsageHistoryBucket] {
+        struct Envelope: Decodable { var rows: [UsageHistoryBucket]? }
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "+&=?#")
+        let timestamp = ISO8601DateFormatter()
+        let query = [
+            ("accountId", accountID),
+            ("scope", scope),
+            ("since", timestamp.string(from: since)),
+            ("until", timestamp.string(from: until)),
+            ("bucket", "hour"),
+        ]
+        guard var components = URLComponents(
+            url: configuration.baseURL.appendingPathComponent("/api/usage/history"),
+            resolvingAgainstBaseURL: false
+        ) else { throw DaemonClientError.invalidResponse }
+        components.percentEncodedQuery = query
+            .map { "\($0)=\($1.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")" }
+            .joined(separator: "&")
+        guard let url = components.url else { throw DaemonClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = Self.dataReadTimeout
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let envelope: Envelope = try await send(request)
+        return envelope.rows ?? []
     }
 
     /// `GET /api/session` — fetches the daemon's mutation token. The server
@@ -260,6 +310,40 @@ public struct DaemonClient: Sendable {
         request.httpBody = try JSONEncoder().encode(Body(configWriteVerified: configWriteVerified))
         let envelope: Envelope = try await send(request)
         return envelope.clientKeyHelper
+    }
+
+    /// `POST /api/codex-profiles/migrate` — run the deferred Codex profile
+    /// move now (issue #677). No body; the daemon answers with exactly one of
+    /// `moved`, `deferred` (plus the holders it found) or `not-needed`. Same
+    /// mutation token header + cookie as every other POST.
+    ///
+    /// The move copies profile trees and rewrites account references, so it
+    /// gets the long read budget rather than the 5 s default. A client-side
+    /// timeout is not a verdict: the daemon finishes (or defers) on its own
+    /// and the next `/api/state` read carries the answer.
+    public func migrateCodexProfiles() async throws -> CodexProfilesMigrationOutcome {
+        struct Envelope: Decodable {
+            var status: String
+            var holders: [String]?
+        }
+        var request = try await authorizedRequest(
+            method: "POST",
+            pathComponents: ["api", "codex-profiles", "migrate"]
+        )
+        request.timeoutInterval = Self.dataReadTimeout
+        let envelope: Envelope = try await send(request)
+        switch envelope.status {
+        case "moved": return .moved
+        case "deferred": return .deferred(holders: envelope.holders ?? [])
+        case "not-needed": return .notNeeded
+        default:
+            // A status this build cannot act on is not a success. Surfacing
+            // it keeps the line up rather than quietly claiming the move ran.
+            throw DaemonClientError.daemonError(
+                message: "The daemon answered with an unknown migration status.",
+                status: 200
+            )
+        }
     }
 
     /// `GET /api/accounts/:id/client-key-helper` — read-only wiring state,
@@ -592,14 +676,18 @@ public struct DaemonClient: Sendable {
     /// `POST /api/accounts` with no profileRef — the daemon creates the
     /// isolated owner-only profile home (step 1) and returns the new account.
     public func createAccount(_ create: AccountCreate) async throws -> DeckAccount {
-        struct Envelope: Decodable { var account: DeckAccount }
+        struct Envelope: Decodable {
+            var account: DeckAccount
+            var profileNote: String?
+        }
         var request = try await authorizedRequest(
             method: "POST",
             pathComponents: ["api", "accounts"]
         )
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(create)
-        let envelope: Envelope = try await send(request)
+        var envelope: Envelope = try await send(request)
+        envelope.account.profileNote = envelope.profileNote
         return envelope.account
     }
 
@@ -684,6 +772,15 @@ public struct DaemonClient: Sendable {
         let _: Ack = try await send(request)
     }
 
+    /// Issue #873: tells the daemon a person opened the deck. True while the
+    /// usage page is still taking a new reading.
+    public func reportDeckOpened() async throws -> Bool {
+        struct Ack: Decodable { var refreshing: Bool }
+        let request = try await authorizedRequest(method: "POST", pathComponents: ["api", "deck", "opened"])
+        let ack: Ack = try await send(request)
+        return ack.refreshing
+    }
+
     /// Builds a token-gated request: fetches a fresh `/api/session` token and
     /// echoes it back as BOTH the `x-modeldeck-token` header and the
     /// `modeldeck_session` cookie (`mutationAllowed` in src/server.mjs
@@ -719,10 +816,10 @@ public struct DaemonClient: Sendable {
         return request
     }
 
-    private func get<Response: Decodable>(_ path: String) async throws -> Response {
+    private func get<Response: Decodable>(_ path: String, timeout: TimeInterval = 5) async throws -> Response {
         var request = URLRequest(url: configuration.baseURL.appendingPathComponent(path))
         request.httpMethod = "GET"
-        request.timeoutInterval = 5
+        request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         return try await send(request)
     }
@@ -756,12 +853,13 @@ public struct DaemonClient: Sendable {
 private struct DaemonErrorBody: Decodable {
     var error: String
     var code: String?
+    var profile: ExistingProfileSummary?
 
     /// The typed error for this body: coded when the daemon attached a
     /// machine-readable code, the classic message-only error otherwise.
     func clientError(status: Int) -> DaemonClientError {
         if let code, !code.isEmpty {
-            return .daemonCodedError(message: error, code: code, status: status)
+            return .daemonCodedError(message: error, code: code, status: status, profile: profile)
         }
         return .daemonError(message: error, status: status)
     }
@@ -771,6 +869,10 @@ extension DaemonClient: AccountActivating {}
 
 extension DaemonClient: ManagedProxyReporting {}
 
+extension DaemonClient: CodexProfilesMigrating {}
+
 extension DaemonClient: WorstCapacityProviding {}
 
 extension DaemonClient: ClientKeyReporting {}
+
+extension DaemonClient: UsageHistoryProviding {}

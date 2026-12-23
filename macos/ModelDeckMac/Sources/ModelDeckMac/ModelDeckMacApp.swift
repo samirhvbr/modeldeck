@@ -27,6 +27,7 @@ struct ModelDeckMacApp: App {
     /// accounts) — the confirmation-gated enable/disable state machine.
     @StateObject private var sharedScopeModel: SharedScopeModel
     @StateObject private var toolUpdateModel: ToolUpdateModel
+    @StateObject private var appRollbackModel: AppRollbackModel
     @StateObject private var appUpdateModel: AppUpdateModel
     @StateObject private var appUpdateAutoChecker: AppUpdateAutoChecker
     /// Issue #121: in-app install state ("Update Now" + the automatic-install
@@ -39,6 +40,9 @@ struct ModelDeckMacApp: App {
     /// Keeps the SPUUpdater alive for the app's lifetime (the install model
     /// holds it weakly on purpose — the seam must never own Sparkle).
     private let sparkleDriver: SparkleUpdateDriver?
+    /// Issue #685: the notification-click router. The center holds its
+    /// delegate weakly, so the app owns it for the process lifetime.
+    private let notificationClickDelegate: UserNotificationClickDelegate
     @StateObject private var notifications: UsageNotificationCoordinator
     /// Issue #377: mid-session model drops post through the same banner seam.
     @StateObject private var modelDropNotifications: ModelDropNotificationCoordinator
@@ -86,9 +90,11 @@ struct ModelDeckMacApp: App {
             // Issue #72: the popover's manual Refresh asks the daemon for a
             // real provider poll so the footer's data age visibly restarts.
             usageRefresher: client,
-            // Issue #503: the deck's time-to-dry line reads the daemon's
-            // #497 forecast — the app's only source for a dry time (0034).
-            forecastProvider: client,
+            deckOpenReporter: client,
+            // Issue #660: after a timed-out data read, one short health
+            // probe decides "busy" (daemon alive, deck keeps its data)
+            // versus "unreachable" (orange banner).
+            healthProbe: client,
             // Issue #260: the burn window survives relaunch, so a
             // self-announcing update (#241) can no longer blank the burst
             // signal mid-run and snap the verdict back to GREEN.
@@ -97,7 +103,16 @@ struct ModelDeckMacApp: App {
         // Phase 5: the same loopback client powers Activate (POST) and the
         // post-switch verification read; a verified state is pushed straight
         // into the status model so the badge and icon agree immediately.
-        let deckModel = DeckPopoverModel(activator: client, stateProvider: client)
+        // Issue #677: the same client runs the deferred Codex profile move on
+        // demand, so the header line's "Move now" is a real action rather
+        // than a description of one.
+        // Issue #771: the cards' "This week" graphs read the same client.
+        let deckModel = DeckPopoverModel(
+            activator: client,
+            stateProvider: client,
+            codexMigrator: client,
+            historyProvider: client
+        )
         deckModel.onVerifiedState = { [weak statusModel] state in
             statusModel?.apply(deckState: state)
         }
@@ -153,10 +168,11 @@ struct ModelDeckMacApp: App {
         // for the guarded op and relays the disclosed outcome calmly.
         let sharedScopeModel = SharedScopeModel(controller: client, stateProvider: client)
         let toolUpdateModel = ToolUpdateModel(updater: client)
-        // Issue #33: the app's own update check against the PUBLIC repo's
-        // GitHub releases feed. Strictly separate from CLI updates; no
-        // self-replacing installer (that's issue #16's signed DMG work).
-        let appUpdateModel = AppUpdateModel(checker: GitHubReleaseChecker())
+        // Issue #33: the app's own update check. Strictly separate from CLI
+        // updates. Issue #685: it reads the SAME appcast Sparkle installs
+        // from (SUFeedURL when the bundle has one), so the check and the
+        // install can never disagree about whether an update exists.
+        let appUpdateModel = AppUpdateModel(checker: AppcastReleaseChecker())
         // Issue #121 (Tim directive 2026-07-22): Sparkle 2 one-click install.
         // The driver exists only when the bundle carries SUFeedURL +
         // SUPublicEDKey (release-dmg.sh stamps the key) — dev builds and
@@ -167,6 +183,16 @@ struct ModelDeckMacApp: App {
             appUpdateInstallModel.attach(driver: sparkleDriver)
             appUpdateModel.canInstallUpdates = true
         }
+        let rollbackLive = AppRollbackLive()
+        let appRollbackModel = AppRollbackModel(
+            currentVersion: AppVersion.current() ?? "",
+            currentBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
+            runningBundle: Bundle.main.bundleURL,
+            publicKey: Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String ?? "",
+            inspector: rollbackLive, swapper: AppRollbackFileSwapper(), launcher: rollbackLive,
+            reserveInstallation: { sparkleDriver?.reserveForRollback() ?? true },
+            releaseInstallation: { sparkleDriver?.releaseRollbackReservation() }
+        )
         // Issue #60: optional daily check of the same releases feed — still
         // the scheduling brain. With Sparkle attached it hands a found
         // update to the install model (quiet install when the automatic
@@ -197,12 +223,16 @@ struct ModelDeckMacApp: App {
         let daemonSetupModel = DaemonSetupModel(dependencies: .live(client: client))
         // Issue #421: all seams live (bundled binary resolved from the
         // cliproxyapi pin, loopback /healthz probe, guarded config writer).
+        // Issue #784: plus the pool role the last daemon state reported,
+        // remembered in UserDefaults; never recorded reads as host.
         let managedProxyModel = ManagedProxyModel(dependencies: .live(reporter: client))
         // Issue #422: all seams live (one named management handshake for
         // detection, launchd/process discovery for adoption, UserDefaults
         // for the remembered choice). Nothing acts without a button press.
+        // Issue #784: it starts from the same remembered role.
         let proxyOnboardingModel = ManagedProxyOnboardingModel(
-            dependencies: .live(proxy: managedProxyModel)
+            dependencies: .live(proxy: managedProxyModel),
+            proxyRole: managedProxyModel.proxyRole
         )
         // Issue #59: the status-item context menu shares the same update
         // model as the gear menu and Settings — one check state everywhere.
@@ -265,16 +295,19 @@ struct ModelDeckMacApp: App {
                     : nil
                 notifications?.thresholds = settings.usageThresholds
             }
-            statusModel?.startAutoRefresh(interval: settings.effectiveAutoRefreshInterval)
+            // Issue #852: reload the cached state even with polling off.
+            statusModel?.startAutoRefresh(interval: settings.effectiveAutoRefreshInterval,
+                                          reloadEvery: settings.stateReloadInterval)
         }
-        // Issue #297: the deck's general-weekly focus toggle is app-local
-        // (UserDefaults on the popover model, never a daemon setting), so it
-        // can't ride onApply above — mirror it into the status model here,
-        // seeded now and on every flip, so the health-mode dot always
-        // evaluates the same pool as the popover chip.
-        statusModel.focusGeneralWeekly = deckModel.focusGeneralWeeklyHeadline
-        deckModel.onGeneralWeeklyFocusChange = { [weak statusModel] focused in
-            statusModel?.focusGeneralWeekly = focused
+        // Issue #297: the deck's health basis (the #254 focus toggle and,
+        // since #746, the lead-window picker) is app-local (UserDefaults on
+        // the popover model, never a daemon setting), so it can't ride
+        // onApply above — mirror it into the status model here, seeded now
+        // and on every change, so the health-mode dot always evaluates the
+        // same pool as the popover chip.
+        statusModel.focusGeneralWeekly = deckModel.healthUsesGeneralWeekly
+        deckModel.onHealthBasisChange = { [weak statusModel] generalWeekly in
+            statusModel?.focusGeneralWeekly = generalWeekly
         }
         // Issue #482: the menu bar's "total:" modes read the SAME column
         // construction and per-row staleness seam as the popover header's
@@ -328,7 +361,18 @@ struct ModelDeckMacApp: App {
             }
         }
         // Every fresh daemon state feeds the notification transition check.
-        statusModel.onStateUpdate = { [weak notifications, weak modelDropNotifications, weak statusModel, weak deckModel, weak daemonSetupModel, weak appUpdateStagedPrompt] worst, state in
+        statusModel.onStateUpdate = { [weak notifications, weak modelDropNotifications, weak statusModel, weak deckModel, weak daemonSetupModel, weak appUpdateStagedPrompt, weak proxyReloginModel, weak managedProxyModel, weak proxyOnboardingModel] worst, state in
+            // Issue #784: every fresh state carries the daemon's pool role,
+            // applied (and remembered) here synchronously and in state
+            // order, so a first read that lands at launch decides before
+            // the launch-time proxy evaluation. Off the pool host the
+            // lifecycle starts nothing, and stops its own proxy when the
+            // role moves to remote; the first-launch question waits for a
+            // host role too.
+            if let state {
+                managedProxyModel?.applyProxyRole(state.proxyRole)
+                proxyOnboardingModel?.applyProxyRole(state.proxyRole)
+            }
             Task { @MainActor [weak notifications] in
                 await notifications?.evaluate(worst: worst, state: state)
             }
@@ -350,6 +394,10 @@ struct ModelDeckMacApp: App {
                 // a health-mode dot picks up a burst-degraded verdict from
                 // THIS sample, not the next refresh's.
                 statusModel.recordBurnSample(state: state)
+                // Issue #677: the daemon retries the Codex profile move on
+                // its own every ~10 minutes, so every fresh state is also
+                // the newest word on whether it is still waiting.
+                deckModel.applyCodexProfilesMigration(state.codexProfilesMigration)
                 // Issue #228: a fresh daemon state that contradicts a
                 // leftover optimistic activation override clears it — the
                 // deck must never keep a ✓ the daemon disowns once no
@@ -377,7 +425,16 @@ struct ModelDeckMacApp: App {
                     // Issue #241: the staged-update badge's Restart popover
                     // is released once the badge itself is gone (restart
                     // clicked, or the staged phase cleared).
-                    updateBadgeVisible: appUpdateStagedPrompt?.isBadgeVisible ?? false
+                    updateBadgeVisible: appUpdateStagedPrompt?.isBadgeVisible ?? false,
+                    // Issue #542: the card's credential indicator is an
+                    // anchor too — without this its open explanation would
+                    // be dismissed by the very next state the deck reads.
+                    proxyCredentialBroken: { row in
+                        ProxyRelogin.cardIndicator(proxyReloginModel?.presentation(
+                            for: row.account,
+                            routedFailures: ProxyRelogin.routedFailures(for: row.account, in: state)
+                        )) != nil
+                    }
                 )
             }
             // Issue #185: a daemon running from a since-deleted bundle keeps
@@ -592,6 +649,21 @@ struct ModelDeckMacApp: App {
         self.floatingDeckController = floatingDeckController
         _floatingDeckModel = StateObject(wrappedValue: floatingDeckModel)
 
+        // Issue #685: notifications are clickable. Set once at app start.
+        // The staged-update banner runs the SAME Restart the deck banner
+        // runs (#241 → #303 hand-off); a usage banner opens the deck.
+        let notificationClickDelegate = UserNotificationClickDelegate(
+            onRestartToUpdate: { appUpdateStagedPrompt.restartNow() },
+            onOpenDeck: {
+                DeckOpener.openDeck(
+                    floatingModel: floatingDeckModel,
+                    floatingController: floatingDeckController
+                )
+            }
+        )
+        notificationClickDelegate.install()
+        self.notificationClickDelegate = notificationClickDelegate
+
         _statusModel = StateObject(wrappedValue: statusModel)
         _deckModel = StateObject(wrappedValue: deckModel)
         _settingsSync = StateObject(wrappedValue: settingsSync)
@@ -605,6 +677,7 @@ struct ModelDeckMacApp: App {
         _identityVerifyModel = StateObject(wrappedValue: identityVerifyModel)
         _sharedScopeModel = StateObject(wrappedValue: sharedScopeModel)
         _toolUpdateModel = StateObject(wrappedValue: toolUpdateModel)
+        _appRollbackModel = StateObject(wrappedValue: appRollbackModel)
         _appUpdateModel = StateObject(wrappedValue: appUpdateModel)
         _appUpdateAutoChecker = StateObject(wrappedValue: appUpdateAutoChecker)
         _appUpdateInstallModel = StateObject(wrappedValue: appUpdateInstallModel)
@@ -683,8 +756,9 @@ struct ModelDeckMacApp: App {
             // label frozen at its launch-time render (.plain) because
             // MenuBarExtra label invalidation doesn't reliably reach
             // value-type dependencies captured up here.
-            MenuBarIconView(statusModel: statusModel)
+            MenuBarIconView(statusModel: statusModel, stagedPromptModel: appUpdateStagedPrompt)
                 .task {
+                    AppRollbackLive.finishLaunch(installModel: appUpdateInstallModel)
                     IconDebugLog.log("label .task fired; starting initial refresh")
                     contextMenuController.install()
                     // Issue #295: a deck that was floating at last quit
@@ -693,11 +767,26 @@ struct ModelDeckMacApp: App {
                     if floatingDeckModel.isDetached {
                         floatingDeckController.show(activate: false)
                     }
-                    // Issue #96: evaluate the bundled-service state before
-                    // the first refresh so a true first run shows the
-                    // consent card, not a bare "daemon unreachable".
-                    await daemonSetupModel.evaluateOnLaunch()
-                    // Issue #421: after the daemon, before the first refresh.
+                    // Issue #96: evaluate the bundled-service state so a true
+                    // first run shows the consent card, not a bare "daemon
+                    // unreachable". Issue #678 (decision 0041): it no longer
+                    // BLOCKS the first state read — the two run together, so
+                    // an ordinary update shows the old daemon's data at once
+                    // and, once the service is verified up, one more read
+                    // lands the recovered daemon on the deck even if the
+                    // first read hit the restart gap (review of PR #687).
+                    // The card still owns the header for genuine setup states.
+                    if IconDebugLog.enabled {
+                        Self.dumpStatusWindows(tag: "pre-refresh")
+                    }
+                    await LaunchReconciliation.runAlongsideFirstRead(
+                        // The explicit verified-up result, never the phase:
+                        // `.quiet` also covers the stand-downs (review of
+                        // PR #687, round 2).
+                        reconcile: { await daemonSetupModel.evaluateOnLaunch() },
+                        read: { await statusModel.refresh() }
+                    )
+                    // Issue #421: after the daemon reconciliation.
                     // Starts the bundled proxy — or refuses loudly when one
                     // is already answering — then watches for a crash.
                     // Issue #422: NEVER silent-on. The lifecycle only runs
@@ -705,6 +794,11 @@ struct ModelDeckMacApp: App {
                     // is held stopped (which also keeps the supervisor from
                     // starting one on its monitoring tick) until they choose
                     // — at the card below, or later in Settings.
+                    // Issue #784: never waits on the daemon. The pool role
+                    // is the one the last state reported, remembered across
+                    // launches (never recorded = host, so a host behaves
+                    // exactly as before), and a first read that landed above
+                    // has already applied the current one.
                     if managedProxyMayRunAtLaunch(
                         recordedChoice: proxyOnboardingModel.choice
                     ) {
@@ -720,10 +814,6 @@ struct ModelDeckMacApp: App {
                     // Issue #60: honors the stored preference; no-op when
                     // automatic checks are off.
                     appUpdateAutoChecker.start()
-                    if IconDebugLog.enabled {
-                        Self.dumpStatusWindows(tag: "pre-refresh")
-                    }
-                    await statusModel.refresh()
                     if IconDebugLog.enabled {
                         try? await Task.sleep(nanoseconds: 2_000_000_000)
                         Self.dumpStatusWindows(tag: "post-refresh+2s")
@@ -757,6 +847,7 @@ struct ModelDeckMacApp: App {
                 identityVerifyModel: identityVerifyModel,
                 updateModel: toolUpdateModel,
                 appUpdateModel: appUpdateModel,
+                appRollbackModel: appRollbackModel,
                 appUpdateAutoChecker: appUpdateAutoChecker,
                 appUpdateInstallModel: appUpdateInstallModel,
                 daemonSetupModel: daemonSetupModel,

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
-import { activeLinkBlockedError } from './adapters/provider-profile.mjs';
+import { updateProviderShellHook } from './provider-shell-env.mjs';
+import { activeLinkBlockedError, moveLegacyHome, safeProfileName } from './adapters/provider-profile.mjs';
 import { execFile, spawn as spawnChild } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -18,6 +19,7 @@ import {
   readClaudeAuthStatus,
   readClaudeProfileIdentity,
   readClaudeRateLimitTier,
+  readClaudePlanDisplayName,
   validateClaudeProfileHome,
 } from './adapters/claude.mjs';
 import {
@@ -25,6 +27,7 @@ import {
   claudeCredentialsPresent,
 } from './adapters/claude-keychain.mjs';
 import { reconcileClaudeProfileExplainer } from './adapters/claude-profile-explainer.mjs';
+import { reconcileSharedTranscripts, sharedTranscriptState } from './shared-transcripts.mjs';
 import {
   assertGrokHomeDirectory,
   fetchGrokUsage,
@@ -45,7 +48,9 @@ import {
   clientKeyHelperCommand,
   clientKeyService,
   clientKeyServiceForRecord,
+  clientKeyShellFetch,
 } from './client-key-helper.mjs';
+import { assertPoolKeyHash, poolKeyEntry, poolKeySelection } from './pool-client-keys.mjs';
 import { claudeModelTier, isModelDowngrade, isModelRecovery } from './model-tier.mjs';
 import {
   createCodexProfileHome,
@@ -68,6 +73,10 @@ import {
   proxyReloginNextPhase,
 } from './proxy-relogin.mjs';
 import {
+  OTEL_HISTORY_PRUNE_BATCH_SIZE,
+  OTEL_HISTORY_RETENTION_DAYS,
+  OTEL_QUARANTINE_PRUNE_BATCH_SIZE,
+  OTEL_QUARANTINE_RETENTION_DAYS,
   REQUEST_USAGE_PRUNE_BATCH_SIZE,
   REQUEST_USAGE_RETENTION_DAYS,
   USAGE_SNAPSHOT_PRUNE_BATCH_SIZE,
@@ -91,6 +100,9 @@ import { runDiagnostician as scanDiagnostician } from './diagnostician.mjs';
 import { refitUsageEstimates } from './usage-estimate.mjs';
 import { collectConfigLintSnapshot, configLintSnapshotOptions } from './config-linter-snapshot.mjs';
 import { configLintFailureFindings, evaluateConfigLint } from './config-linter.mjs';
+import { CLAUDE_PROFILES_DIR, CODEX_PROFILES_DIR } from './paths.mjs';
+import { migrateCodexProfilesDir } from './codex-profiles-migration.mjs';
+import { claudeUsageTags, poolCredentialDetail, poolMemberTag } from './pool-member-tag.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -108,6 +120,9 @@ const ACTIVE_SESSION_REFRESH_CAP_MS = 30 * 60_000;
 
 const DAY_MS = 24 * 60 * 60_000;
 export const USAGE_SNAPSHOT_PRUNE_INTERVAL_MS = DAY_MS;
+const USAGE_SNAPSHOT_FIRST_PRUNE_DELAY_MS = 30_000;
+const OTEL_QUARANTINE_PRUNE_PAUSE_MS = 25;
+const OTEL_QUARANTINE_CHECKPOINT_BATCHES = 20;
 export const WAREHOUSE_INGEST_INTERVAL_MS = 15 * 60_000;
 export const CONFIG_LINT_INTERVAL_MS = DAY_MS;
 
@@ -117,6 +132,15 @@ export const CONFIG_LINT_INTERVAL_MS = DAY_MS;
 // same evidence bar without adding a clock or polling loop.
 export const MEMBER_BLACKOUT_FAILURE_THRESHOLD = 3;
 const MEMBER_BLACKOUT_REMEDY = 'Sign in again to restore proxy routing.';
+// Issue #572: an overload-class streak (5xx incl. Anthropic's 529, plus
+// timeout/rate-limit) is the provider's problem, not the credential's —
+// telling the user to sign in again is the wrong remedy, and the live
+// incident wore it for a day. Classified on the streak's latest status code.
+const MEMBER_BLACKOUT_TRANSIENT_REMEDY = 'No action needed because a successful request through this subscription clears the alert.';
+
+export function memberBlackoutTransientStatus(statusCode) {
+  return statusCode != null && ((statusCode >= 500 && statusCode <= 599) || statusCode === 408 || statusCode === 429);
+}
 
 /// Issue #539: the pool identities the proxy reports as `active` — a finished
 /// sign-in, not a refresh in progress. Keyed exactly like
@@ -174,6 +198,28 @@ const CLAUDE_RENEWAL_MODEL = 'claude-haiku-4-5-20251001';
 // renew…", which read as a failed to-do).
 const CLAUDE_RENEWAL_BUSY_DETAIL = 'Will renew automatically at the next quiet moment — a Claude session is running right now.';
 const CLAUDE_RENEWAL_BUDGET_OUTCOMES = new Set(['renewed', 'failed']);
+// Issue #724: network errors need a visible cause without spending one of the
+// six provider attempts; classification stays credential-free and redacted.
+const CLAUDE_RENEWAL_NETWORK_PATTERN = /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|Connection error|Can't reach the API server|isNetworkDown/i;
+const CLAUDE_RENEWAL_AUTH_PATTERN = /401|invalid_grant|OAuth|expired|not logged in|authentication/i;
+// Review of #724 (PR #731): explicit auth evidence outranks the broad
+// "Connection error" marker, or a 401 whose text also says "connection"
+// would be filed as network and retry unbudgeted forever. "expired" stays in
+// the broad pattern only: an SSL "certificate expired" is not an auth verdict.
+const CLAUDE_RENEWAL_STRONG_AUTH_PATTERN = /401|invalid_grant|OAuth|not logged in|authentication/i;
+
+// CodeRabbit on PR #731: the long-token rule alone left short Basic/Bearer
+// values and token=/authToken= fields readable. Same families the daemon
+// entry's redactObviousSecrets covers, plus Basic; value-bearing forms first
+// so the bare-prefix rule cannot pre-empt them.
+function redactClaudeRenewalDetail(value) {
+  return String(value || '')
+    .split(/\r?\n/).find((line) => line.trim())?.trim()
+    ?.replace(/\b(Bearer|Basic)\s+[^\s'"]+/gi, '$1 <redacted>')
+    .replace(/\b(auth[_-]?token|access[_-]?token|refresh[_-]?token|api[_-]?key|token)(\s*[=:]\s*)[^\s&'"]+/gi, '$1$2<redacted>')
+    .replace(/(sk-ant-|[A-Za-z0-9_-]{40,})/g, '<redacted>')
+    .slice(0, 160) || '';
+}
 const CLAUDE_AUTH_OVERRIDE_KEYS = [
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_AUTH_TOKEN',
@@ -204,6 +250,13 @@ export const CLIPROXY_API_KEY_HELPER = LEGACY_CLIENT_KEY_HELPER;
 export const DEFAULT_CLIPROXY_BASE_URL = 'http://127.0.0.1:8317';
 const DEFAULT_PROXY_JOIN_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_PROXY_JOIN_TIMEOUT_MS = 5 * 60_000;
+// Issue #827: remote decks show the hub's pool record, so the hub is read
+// every minute, and its record counts only while under 10 minutes old
+// (the hub's rebalancer writes weights every 5).
+export const POOL_HUB_POLL_MS = 60_000;
+const POOL_HUB_SOON_MS = 5_000; // the next read while the page is taking a new reading (#873)
+export const POOL_HUB_FRESH_MS = 10 * 60_000;
+const POOL_HUB_CREDENTIALS = new Set(['ok', 'error', 'resting', 'disabled']);
 const DEFAULT_PROXY_JOIN_TERMINATION_GRACE_MS = 2_000;
 
 // A CLIProxyAPI instance is local by definition; anything else (corporate
@@ -560,6 +613,12 @@ const CLIENT_KEY_REPORT_MAX_ENTRIES = 1000;
 const CLIENT_KEY_REPORT_MAX_GENERATION = 1_000_000_000;
 export const CLIENT_KEY_REPORT_MAX_GENERATION_JUMP = 1_000_000;
 const SHA256_OF_EMPTY_STRING = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+// #847: the refusal a disabled provider read throws. Never a provider failure.
+const PROVIDER_USAGE_READS_OFF = 'provider-usage-reads-off';
+
+const readsOffMark = (error) => (error?.code === PROVIDER_USAGE_READS_OFF ? { readsOff: true } : {});
+
+const CLAUDE_UNMANAGE_UNAVAILABLE_REASON = 'Turning off account switching for Claude is not available yet. Your accounts and history are unchanged.';
 
 function serviceError(message, statusCode) {
   const error = new Error(message);
@@ -683,6 +742,134 @@ function managedCodexProfile(profileRef, profilesDir) {
   return managedProfile(profileRef, profilesDir, 'Codex');
 }
 
+/// Issue #827: validate the hub page's `pool` block into
+/// `{ readAt, members: Map<provider:tag, entry | null> }`. A tag listed twice
+/// maps to null so it matches nobody. A detail other than the two safe forms
+/// (`poolCredentialDetail`) is refused. Throws on any malformed field.
+function parsePoolHubRecord(pool) {
+  const invalid = () => { throw new Error('invalid hub pool'); };
+  if (!pool || typeof pool !== 'object' || !isIso8601Timestamp(pool.readAt)
+    || !Array.isArray(pool.members) || pool.members.length > 200) invalid();
+  const members = new Map();
+  for (const entry of pool.members) {
+    if (!entry || (entry.provider !== 'claude' && entry.provider !== 'codex')
+      || typeof entry.match !== 'string' || !/^[0-9a-f]{24}$/.test(entry.match)
+      || !(entry.weight === null || (Number.isInteger(entry.weight) && entry.weight >= 0 && entry.weight <= 1000))
+      || typeof entry.fableExcluded !== 'boolean'
+      || !(entry.credential === null || POOL_HUB_CREDENTIALS.has(entry.credential))
+      || !(entry.credentialDetail === null
+        || poolCredentialDetail(entry.credential, entry.credentialDetail) === entry.credentialDetail)) {
+      invalid();
+    }
+    const key = `${entry.provider}:${entry.match}`;
+    members.set(key, members.has(key) ? null : {
+      weight: entry.weight, fableExcluded: entry.fableExcluded,
+      credential: entry.credential, credentialDetail: entry.credentialDetail,
+    });
+  }
+  return { readAt: Date.parse(pool.readAt), members };
+}
+
+/// Issue #836: validate the usage page's `usage` block into
+/// `{ readAt, windows: Map<tag, windows | null>, cards }`. A tag two cards list
+/// maps to null so it matches nobody. `cards` keeps each card's name and Team
+/// flag for the page-only cards (#868); `planCards` holds the cards of #871.
+/// Throws on any malformed field.
+function parsePoolHubUsage(usage) {
+  const invalid = () => { throw new Error('invalid hub usage'); };
+  if (!usage || typeof usage !== 'object' || !isIso8601Timestamp(usage.readAt)
+    || !Array.isArray(usage.accounts) || usage.accounts.length > 200) invalid();
+  const byTag = new Map();
+  const cards = [];
+  for (const entry of usage.accounts) {
+    if (!entry || !Array.isArray(entry.matches) || !entry.matches.length || entry.matches.length > 8
+      || !entry.matches.every((tag) => typeof tag === 'string' && /^[0-9a-f]{24}$/.test(tag))
+      || !Array.isArray(entry.windows) || entry.windows.length > 12
+      || !(entry.label === undefined || (typeof entry.label === 'string' && entry.label.trim() && [...entry.label].length <= 64
+        && !entry.label.includes('@')))
+      || !(entry.team === undefined || typeof entry.team === 'boolean')) invalid();
+    const windows = pageWindows(entry.windows, invalid);
+    for (const tag of new Set(entry.matches)) byTag.set(tag, byTag.has(tag) ? null : windows);
+    cards.push({ matches: [...new Set(entry.matches)], label: entry.label?.trim() ?? null, team: entry.team === true, windows });
+  }
+  // Issue #871: cards that are no account anywhere. One this daemon does not
+  // know or cannot read is left out, so it never costs the other cards.
+  const planCards = [];
+  if (usage.planCards !== undefined && (!Array.isArray(usage.planCards) || usage.planCards.length > 50)) invalid();
+  for (const entry of usage.planCards ?? []) {
+    if (!PLAN_CARD_PROVIDERS.has(entry?.provider) || typeof entry.id !== 'string' || !/^[0-9a-f]{24}$/.test(entry.id)
+      || !shortText(entry.label) || !(entry.plan === undefined || shortText(entry.plan))
+      || !(entry.problem === undefined || shortText(entry.problem))
+      || !Array.isArray(entry.windows) || entry.windows.length > 12) continue;
+    let windows;
+    try { windows = pageWindows(entry.windows, invalid); } catch { continue; }
+    planCards.push({ provider: entry.provider, id: entry.id, label: entry.label.trim(), plan: entry.plan ?? null, problem: entry.problem ?? null,
+      email: typeof entry.email === 'string' && /^[^\s@]{1,64}@[^\s@]{1,64}$/.test(entry.email) ? entry.email : null, windows });
+  }
+  return { readAt: Date.parse(usage.readAt), windows: byTag, cards, planCards };
+}
+
+const PLAN_CARD_PROVIDERS = new Set(['codex', 'google']);
+const shortText = (s) => typeof s === 'string' && !!s.trim() && [...s].length <= 64 && !s.includes('@');
+
+function pageWindows(windows, invalid) {
+  return windows.map((w) => {
+    if (!w || typeof w.scope !== 'string' || !w.scope.trim() || w.scope.length > 64
+      || typeof w.usedPercent !== 'number' || !(w.usedPercent >= 0 && w.usedPercent <= 100)
+      || !(w.resetsAt === null || isIso8601Timestamp(w.resetsAt))
+      || !isIso8601Timestamp(w.observedAt)
+      || !(w.source === null || (typeof w.source === 'string' && w.source.length <= 64))) invalid();
+    return { scope: w.scope, usedPercent: w.usedPercent, resetsAt: w.resetsAt, observedAt: w.observedAt, source: w.source,
+      ...(w.unconfirmed === true ? { unconfirmed: true } : {}) };
+  });
+}
+
+/// One page window as a usage row: the page's reading, named by its source
+/// ("Studio · T3") and keeping its "unconfirmed" mark (#866).
+function poolHubRow(accountId, scope, w) {
+  return {
+    accountId, scope, usedPercent: w.usedPercent, remainingPercent: Math.round((100 - w.usedPercent) * 10) / 10,
+    resetsAt: w.resetsAt, observedAt: w.observedAt, source: 'pool-hub', stale: false,
+    detail: w.unconfirmed ? { unconfirmed: true } : {},
+    ...(w.source ? { hubSource: w.source } : {}),
+  };
+}
+
+/// The page card a Claude account here takes its numbers from, or null.
+/// Two different cards, or a tag the page lists twice, match nothing.
+function poolHubMatch(hub, account) {
+  if (account.provider !== 'claude') return null;
+  const found = new Set(claudeUsageTags(account.identity, account.metadata?.claudeAccountUuid)
+    .filter((tag) => hub.windows.has(tag)).map((tag) => hub.windows.get(tag)));
+  return found.size === 1 && !found.has(null) ? [...found][0] : null;
+}
+
+/// #868, the page's rule from #864 with the page's boundaries: when an
+/// account's newest reading is at most 6 hours old, drop its windows read
+/// more than 6 hours before it. An all-old account keeps every window; its
+/// age line says how old.
+const LEFT_BEHIND_MS = 6 * 3_600_000;
+function dropLeftBehind(rows, now) {
+  const newest = new Map();
+  for (const row of rows) {
+    const at = Date.parse(row.observedAt);
+    if (at > (newest.get(row.accountId) ?? -Infinity)) newest.set(row.accountId, at);
+  }
+  return rows.filter((row) => {
+    const top = newest.get(row.accountId);
+    return !(now - top <= LEFT_BEHIND_MS && top - Date.parse(row.observedAt) > LEFT_BEHIND_MS);
+  });
+}
+
+/// Issue #836 review: one key for the spellings of the same window, as the
+/// deck reads them; model windows ("Fable weekly") keep their own key.
+function usageWindowKey(scope) {
+  const lower = String(scope).trim().toLowerCase();
+  if (['5h', '5hr', '5-hour', 'five_hour', 'session'].includes(lower)) return '5-hour';
+  if (['week', 'weekly', '7d', 'seven_day'].includes(lower)) return 'weekly';
+  return lower;
+}
+
 function isIso8601Timestamp(value) {
   if (typeof value !== 'string') return false;
   const match = value.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-](\d{2}):(\d{2}))$/);
@@ -730,7 +917,7 @@ export class ModelDeckService {
     this.store = store;
     this.projectsRoot = options.projectsRoot;
     this.claudePath = options.claudePath || 'claude';
-    this.claudeProfilesDir = options.claudeProfilesDir || path.join(os.homedir(), 'Library', 'Application Support', 'ModelDeck', 'claude-profiles');
+    this.claudeProfilesDir = options.claudeProfilesDir || CLAUDE_PROFILES_DIR;
     this.claudeActiveLink = options.claudeActiveLink || path.join(os.homedir(), '.claude');
     // Issue #596: where an UNPINNED `claude` writes its default .claude.json.
     // Defaults to the active link's parent (production: the user's home).
@@ -789,7 +976,12 @@ export class ModelDeckService {
     this.proxyReloginDriver = options.proxyReloginDriver || new ProxyReloginDriver({
       baseUrl: this.cliproxyBaseUrl,
       managementKeyPath: this.cliproxyManagementKeyPath,
-      fetcher: options.proxyReloginFetch || globalThis.fetch,
+      fetcher: (url, init) => {
+        // A role change can finish while the driver reads the key.
+        const remote = this.proxyRoleRemote();
+        if (remote) throw Object.assign(serviceError(remote.reason, 409), remote);
+        return (options.proxyReloginFetch || globalThis.fetch)(url, init);
+      },
       readFile: options.proxyReloginReadFile || fs.promises.readFile,
       requestTimeoutMs: options.proxyReloginRequestTimeoutMs,
     });
@@ -820,6 +1012,7 @@ export class ModelDeckService {
       warn: options.warnUsageQueue,
       log: options.logUsageQueue,
       requestTimeoutMs: options.usageQueueRequestTimeoutMs,
+      canPull: () => !this.proxyRoleRemote(),
     });
     this.detectForeignUsageConsumers = options.detectForeignUsageConsumers
       || ((guardOptions) => (options.platform || process.platform) === 'darwin'
@@ -879,7 +1072,25 @@ export class ModelDeckService {
     this.statuslineIngestTimer = null;
     this.codexPath = options.codexPath || 'codex';
     this.codexActiveLink = options.codexActiveLink || path.join(os.homedir(), '.codex');
-    this.codexProfilesDir = options.codexProfilesDir || path.join(os.homedir(), '.codex-profiles');
+    this.codexProfilesDir = options.codexProfilesDir || CODEX_PROFILES_DIR;
+    // Only the production composition root supplies the legacy home. Isolated
+    // services must never discover or migrate a developer's live credentials.
+    this.codexLegacyProfilesDir = options.codexLegacyProfilesDir || null;
+    this.codexMigrationOptions = options.codexMigrationOptions || {};
+    this.logCodexMigration = options.logCodexMigration || ((message) => console.error(`[modeldeck] ${message}`));
+    this.codexProfilesMigrationWarning = null;
+    this.codexProfilesMigrationBlocked = false;
+    this.codexProfilesMigrationPromise = null;
+    this.codexProfilesMigrationTimer = null;
+    this.codexProfilesMigrationStopped = false;
+    this.codexProfilesMigration = null;
+    this.codexProfilesMigrationReaders = 0;
+    this.codexShellEnvFile = options.codexShellEnvFile || path.join(this.dataDir, 'codex-env.sh');
+    this.providerManagementOperations = new Set();
+    this.providerTakeovers = new Set();
+    this.codexActivationCount = 0;
+    this.moveLegacyHome = options.moveLegacyHome || moveLegacyHome;
+    this.initializeProviderManagement();
     // External Grok data is opt-in at this seam. The production composition
     // root passes GROK_SESSIONS_DIR; isolated service fixtures therefore cannot
     // fall through to the user's real ~/.grok store.
@@ -892,18 +1103,32 @@ export class ModelDeckService {
       && grokHomeDiscoveryEntryLimit > 0
       ? grokHomeDiscoveryEntryLimit
       : DEFAULT_GROK_HOME_DISCOVERY_ENTRY_LIMIT;
-    this.fetchClaude = options.fetchClaude || fetchClaudeUsage;
-    this.fetchCodex = options.fetchCodex || fetchCodexRateLimits;
-    this.fetchGrok = options.fetchGrok || fetchGrokUsage;
-    this.activateClaude = options.activateClaude || activateClaudeProfile;
+    // #847: every provider read with a stored sign-in refuses while
+    // providerUsageReadsEnabled is off, whatever path or timing reaches it.
+    const guarded = (read) => (...args) => { this.assertProviderUsageReadsAllowed(); return read(...args); };
+    this.fetchClaude = guarded(options.fetchClaude || fetchClaudeUsage);
+    this.fetchCodex = guarded(options.fetchCodex || fetchCodexRateLimits);
+    this.fetchGrok = guarded(options.fetchGrok || fetchGrokUsage);
+    this.activateClaude = (...args) => {
+      this.requireManaged('claude');
+      return (options.activateClaude || activateClaudeProfile)(...args);
+    };
+    this.sharedTranscriptWarnings = new Map();
+    this.sharedTranscriptTasks = new Map();
+    this.sharedTranscriptCounts = new Map();
+    this.sharedTranscriptCountTasks = new Map();
     this.createClaudeProfile = options.createClaudeProfile || createClaudeProfileHome;
+    // A numbered fresh home can be another add's base name. Reserve the
+    // provider through creation and rollback so neither can adopt it early.
+    this.accountProfileCreations = new Set();
     this.ensureClaudeProfileExplainer = options.reconcileClaudeProfileExplainer
       || reconcileClaudeProfileExplainer;
     this.createCodexProfile = options.createCodexProfile || createCodexProfileHome;
-    this.readClaudeAuth = options.readClaudeAuth || readClaudeAuthStatus;
+    this.readClaudeAuth = guarded(options.readClaudeAuth || readClaudeAuthStatus);
     this.readClaudeTier = options.readClaudeTier || readClaudeRateLimitTier;
+    this.readClaudePlanName = options.readClaudePlanName || readClaudePlanDisplayName;
     this.readClaudeIdentity = options.readClaudeIdentity || readClaudeProfileIdentity;
-    this.readCodexAuth = options.readCodexAuth || readCodexLoginStatus;
+    this.readCodexAuth = guarded(options.readCodexAuth || readCodexLoginStatus);
     this.readCodexPlan = options.readCodexPlan || readCodexPlan;
     this.readCodexAccountId = options.readCodexAccountId || readCodexAccountId;
     this.claudeCredentialsPresent = options.claudeCredentialsPresent || claudeCredentialsPresent;
@@ -943,6 +1168,18 @@ export class ModelDeckService {
     this.now = options.now || Date.now;
     this.setTimeout = options.setTimeout || globalThis.setTimeout;
     this.clearTimeout = options.clearTimeout || globalThis.clearTimeout;
+    this.poolHubFetch = options.poolHubFetch || globalThis.fetch;
+    this.logPoolHub = options.logPoolHub || ((message) => console.error(message));
+    this.poolHubUrl = '';
+    this.poolHubStopped = true;
+    this.poolHubTimer = null;
+    this.poolHubRequest = null;
+    this.poolHubStatus = { lastAttemptAt: null, lastAnsweredAt: null, lastFailedAt: null, lastReadOk: null };
+    this.poolHubFailed = false;
+    this.poolHubPool = null;
+    this.poolHubUsage = null;
+    this.poolHubOpened = false;
+    this.poolHubRefreshing = false;
     this.yieldToServeLoop = options.yieldToServeLoop
       || (() => new Promise((resolve) => setImmediate(resolve)));
     this.logUsageSnapshotPrune = options.logUsageSnapshotPrune
@@ -951,10 +1188,25 @@ export class ModelDeckService {
       });
     this.logRequestUsagePrune = options.logRequestUsagePrune
       || ((count) => console.log(`[modeldeck] request usage pruned: ${count}`));
+    this.logOtelQuarantinePrune = options.logOtelQuarantinePrune
+      || ((count, elapsedMs) => console.log(`[modeldeck] OTLP quarantine pruned: ${count} rows in ${(elapsedMs / 1_000).toFixed(2)} s`));
+    this.logOtelHistoryPrune = options.logOtelHistoryPrune
+      || ((counts) => {
+        if (counts.otel_metrics + counts.otel_events > 0) {
+          console.log(`[modeldeck] OTLP history pruned: metrics=${counts.otel_metrics} events=${counts.otel_events}`);
+        }
+      });
+    this.logFreePageReclaim = options.logFreePageReclaim
+      || ((passes, remaining) => {
+        if (passes > 0) console.log(`[modeldeck] database free pages reclaimed in ${passes} passes; ${remaining} remaining`);
+      });
     this.usageSnapshotPruneTimer = null;
     this.usageSnapshotPrunePromise = null;
     this.requestUsagePrunePromise = null;
+    this.scheduledPrunePromise = null;
+    this.otelQuarantinePrunePromise = null;
     this.usageSnapshotPruneStarted = false;
+    this.usageSnapshotPruneWaitingForState = false;
     this.usageSnapshotPruneGeneration = 0;
     this.usageQueueConsumerTimer = null;
     this.usageQueueConsumerPromise = null;
@@ -982,6 +1234,7 @@ export class ModelDeckService {
       || ((message) => console.error(`[modeldeck] ${message}`));
     this.warehouseIngestTimer = null;
     this.warehouseIngestPromise = null;
+    this.warehouseIngestActive = false;
     this.warehouseIngestStarted = false;
     this.warehouseIngestGeneration = 0;
     this.warehouseIngestScheduledEnabled = null;
@@ -1096,18 +1349,28 @@ export class ModelDeckService {
     this.configLintClearTimeout = options.configLintClearTimeout || globalThis.clearTimeout;
     this.configLintLatest = null;
     this.configLintPromise = null;
+    this.configLintActive = false;
     this.configLintTimer = null;
     this.configLintStarted = false;
     this.configLintGeneration = 0;
   }
 
   configLintStatus() {
+    // A report taken under the other proxy role describes a pool this Mac no
+    // longer (or does not yet) manage; never serve it as current (#784 review).
+    if (this.configLintLatest && this.configLintRole !== this.store.getSettings().proxyRole) {
+      return { generatedAt: null, findings: [] };
+    }
     return this.configLintLatest || { generatedAt: null, findings: [] };
   }
 
   async runConfigLint() {
     if (this.configLintPromise) return this.configLintPromise;
     const task = (async () => {
+      if (this.codexProfilesMigrationPromise) await this.codexProfilesMigrationPromise;
+      if (this.codexProfilesMigrationBlocked) return this.configLintStatus();
+      this.configLintActive = true;
+      const role = this.store.getSettings().proxyRole;
       let findings;
       try {
         const snapshot = await this.configLintSnapshotCollector(configLintSnapshotOptions(this));
@@ -1120,12 +1383,13 @@ export class ModelDeckService {
         findings,
       };
       this.configLintLatest = report;
-      return report;
+      this.configLintRole = role;
+      return this.configLintStatus();
     })();
     this.configLintPromise = task;
     try { return await task; }
     finally {
-      if (this.configLintPromise === task) this.configLintPromise = null;
+      if (this.configLintPromise === task) { this.configLintPromise = null; this.configLintActive = false; }
     }
   }
 
@@ -1157,17 +1421,99 @@ export class ModelDeckService {
     await this.configLintPromise?.catch(() => {});
   }
 
+  migrateCodexProfilesDir() {
+    if (this.codexProfilesMigrationPromise) return this.codexProfilesMigrationPromise;
+    if (this.demoFixtures || this.codexProfilesMigrationStopped) return Promise.resolve({});
+    if (this.codexProfilesMigrationTimer != null) this.clearTimeout(this.codexProfilesMigrationTimer);
+    this.codexProfilesMigrationTimer = null;
+    this.codexProfilesMigrationTarget ??= this.codexProfilesDir;
+    this.codexProfilesMigrationPromise = migrateCodexProfilesDir({
+      now: () => new Date(this.now()),
+      ...this.codexMigrationOptions,
+      isDaemonBusy: () => {
+        // Queued lint/ingest passes await this migration; only active work
+        // can still hold an old account reference.
+        const inUse = Boolean(this.codexProfilesMigrationReaders || this.refreshPromise || this.warehouseIngestActive
+          || this.configLintActive || this.autoRefreshStartupTasks.size
+          || this.providerManagementOperations.size || this.codexActivationCount);
+        return { inUse, holders: inUse ? [path.basename(this.daemonExecPath)] : [] };
+      },
+      store: this.store, legacyDir: this.codexLegacyProfilesDir,
+      profilesDir: this.codexProfilesMigrationTarget, activeLink: this.codexActiveLink,
+      dataDir: this.dataDir, log: this.logCodexMigration,
+    }).then(async (result) => {
+      // A busy, untouched legacy install must remain usable. New accounts
+      // also stay there so they cannot fill the destination and defeat retry.
+      this.codexProfilesDir = result.profilesDir || this.codexProfilesMigrationTarget;
+      this.initializeProviderManagement();
+      // A deferred migration can leave a terminal pin on the legacy root.
+      // Retry after an already-completed migration too, if its pin write failed.
+      if (this.codexLegacyProfilesDir && !result.blocked && this.isProviderManaged('codex')) {
+        try {
+          const envStat = await fs.promises.lstat(this.codexShellEnvFile).catch((error) => {
+            if (error.code === 'ENOENT') return null;
+            throw error;
+          });
+          if (envStat) {
+            if (!envStat.isFile() || !fs.lstatSync(this.codexActiveLink).isSymbolicLink()) throw new Error('Unsafe Codex terminal pin');
+            const target = fs.realpathSync(this.codexActiveLink);
+            const account = this.store.listAccounts().find((item) => item.provider === 'codex' && path.resolve(item.profileRef) === target);
+            // A pin to a profile with no registered account (its accounts were
+            // removed) is not ModelDeck's to rewrite, and must never shut the
+            // daemon: the Studio lost every card to it on 2026-11-19.
+            if (!account) this.logCodexMigration('Codex terminal pin names no registered account; left unchanged');
+            else await this.writeCodexShellEnvFile(this.providerProfileRef(account));
+          }
+        } catch {
+          result = { ...result, retryable: false, blocked: true, warning: 'The Codex terminal environment could not be updated. Restart ModelDeck to retry.' };
+        }
+      }
+      this.codexProfilesMigrationWarning = result.warning || null;
+      this.codexProfilesMigrationBlocked = result.blocked === true;
+      if (result.migrated) {
+        this.codexProfilesMigration = { status: 'done', movedAt: new Date(this.now()).toISOString() };
+      } else if (result.warning) {
+        this.codexProfilesMigration = {
+          status: 'deferred', holders: result.holders || [],
+          since: this.codexProfilesMigration?.since || new Date(this.now()).toISOString(),
+        };
+      } else if (this.codexProfilesMigration?.status !== 'done') {
+        this.codexProfilesMigration = null;
+      }
+      if (result.retryable && !result.blocked && !this.codexProfilesMigrationStopped) {
+        const delay = 10 * 60_000 + (Math.random() * 4 - 2) * 60_000;
+        this.codexProfilesMigrationTimer = this.setTimeout(() => {
+          this.codexProfilesMigrationTimer = null;
+          return this.migrateCodexProfilesDir();
+        }, delay);
+        this.codexProfilesMigrationTimer?.unref?.();
+      }
+      return result;
+    }).finally(() => { this.codexProfilesMigrationPromise = null; });
+    return this.codexProfilesMigrationPromise;
+  }
+
+  async stopCodexProfilesMigration() {
+    this.codexProfilesMigrationStopped = true;
+    if (this.codexProfilesMigrationTimer != null) this.clearTimeout(this.codexProfilesMigrationTimer);
+    this.codexProfilesMigrationTimer = null;
+    await this.codexProfilesMigrationPromise;
+  }
+
   startAutoRefresh() {
     if (this.autoRefreshStarted) return;
     // Demo fixture mode: fixtures never refresh, so never arm the scheduler.
     if (this.demoFixtures) return;
     this.autoRefreshStarted = true;
+    this.poolHubStopped = false;
+    this.reschedulePoolHub();
     // Local, credential-free startup migration for pre-#62 Claude rows.
     void this.trackAutoRefreshStartup(this.backfillClaudeIdentities()).catch(() => {});
     // Issue #203: every managed Claude home carries the same inert profile
     // explainer. Reconcile alongside the #190/#189 statusline startup repair
     // so upgrades to the pinned block reach profiles created by older builds.
     void this.trackAutoRefreshStartup(this.reconcileClaudeProfileExplainers()).catch(() => {});
+    void this.trackAutoRefreshStartup(this.reconcileActiveTranscripts()).catch(() => {});
     // Issue #189: before anything else statusline, repair tees still
     // pointing at a daemon binary that has since moved or been deleted
     // (same bug class as #185's dead release-worktree daemon).
@@ -1189,7 +1535,7 @@ export class ModelDeckService {
     this.startClaudeStatuslineWatcher();
     const generation = ++this.autoRefreshGeneration;
     const settings = this.store.getSettings();
-    if (settings.sharedUserScopeEnabled) {
+    if (settings.sharedUserScopeEnabled && this.isProviderManaged('claude')) {
       void this.trackAutoRefreshStartup(this.sharedScope.start()).catch(() => {
         // Provider paths can contain account labels; never echo them into the
         // daemon log from a filesystem exception.
@@ -1211,6 +1557,8 @@ export class ModelDeckService {
   }
 
   stopAutoRefresh() {
+    this.poolHubStopped = true;
+    this.stopPoolHub();
     this.autoRefreshStarted = false;
     this.autoRefreshGeneration += 1;
     if (this.autoRefreshTimer != null) this.clearTimeout(this.autoRefreshTimer);
@@ -1243,37 +1591,61 @@ export class ModelDeckService {
     if (this.usageSnapshotPruneStarted) return;
     this.usageSnapshotPruneStarted = true;
     const generation = ++this.usageSnapshotPruneGeneration;
-    this.runScheduledUsageSnapshotPrune(generation);
+    this.usageSnapshotPruneWaitingForState = true;
+    this.scheduleUsageSnapshotPrune(USAGE_SNAPSHOT_FIRST_PRUNE_DELAY_MS, generation);
+  }
+
+  scheduleUsageSnapshotPrune(delay, generation = this.usageSnapshotPruneGeneration) {
+    if (this.usageSnapshotPruneTimer != null) this.clearTimeout(this.usageSnapshotPruneTimer);
+    this.usageSnapshotPruneTimer = this.setTimeout(() => {
+      this.usageSnapshotPruneTimer = null;
+      if (!this.usageSnapshotPruneStarted || generation !== this.usageSnapshotPruneGeneration) return;
+      this.usageSnapshotPruneWaitingForState = false;
+      this.runScheduledUsageSnapshotPrune(generation);
+    }, delay);
+    this.usageSnapshotPruneTimer?.unref?.();
   }
 
   async stopUsageSnapshotRetention() {
     this.usageSnapshotPruneStarted = false;
+    this.usageSnapshotPruneWaitingForState = false;
     this.usageSnapshotPruneGeneration += 1;
     if (this.usageSnapshotPruneTimer != null) this.clearTimeout(this.usageSnapshotPruneTimer);
     this.usageSnapshotPruneTimer = null;
     // The Store is closed immediately after app.close(), so let a batch already
     // in progress finish before the caller can close its SQLite connection.
+    // Issue #701 (Astra review of PR #702): the scheduled run chains a
+    // reclaim AFTER the prunes, so a snapshot of the individual promises
+    // taken mid-prune misses it. Await the whole scheduled run, plus any
+    // prune or reclaim a manual caller started on its own.
     await Promise.all([
+      (this.scheduledPrunePromise || Promise.resolve()).catch(() => {}),
       (this.usageSnapshotPrunePromise || Promise.resolve()).catch(() => {}),
       (this.requestUsagePrunePromise || Promise.resolve()).catch(() => {}),
+      (this.otelQuarantinePrunePromise || Promise.resolve()).catch(() => {}),
+      (this.otelHistoryPrunePromise || Promise.resolve()).catch(() => {}),
+      (this.freePageReclaimPromise || Promise.resolve()).catch(() => {}),
     ]);
   }
 
   runScheduledUsageSnapshotPrune(generation) {
-    void Promise.all([
+    const run = Promise.all([
       this.pruneUsageSnapshots(),
       this.pruneRequestUsage(),
-    ]).catch((error) => {
+      this.pruneOtelQuarantine(),
+      this.pruneOtelHistory(),
+    ]).then(() => {
+      // A stop that landed during the prunes owns the Store now.
+      if (!this.usageSnapshotPruneStarted || generation !== this.usageSnapshotPruneGeneration) return 0;
+      return this.reclaimFreePages();
+    }).catch((error) => {
       console.error(`[modeldeck] usage retention prune failed: ${error?.message || error}`);
     }).finally(() => {
+      if (this.scheduledPrunePromise === run) this.scheduledPrunePromise = null;
       if (!this.usageSnapshotPruneStarted || generation !== this.usageSnapshotPruneGeneration) return;
-      this.usageSnapshotPruneTimer = this.setTimeout(() => {
-        this.usageSnapshotPruneTimer = null;
-        if (!this.usageSnapshotPruneStarted || generation !== this.usageSnapshotPruneGeneration) return;
-        this.runScheduledUsageSnapshotPrune(generation);
-      }, USAGE_SNAPSHOT_PRUNE_INTERVAL_MS);
-      this.usageSnapshotPruneTimer?.unref?.();
+      this.scheduleUsageSnapshotPrune(USAGE_SNAPSHOT_PRUNE_INTERVAL_MS, generation);
     });
+    this.scheduledPrunePromise = run;
   }
 
   /// Drain expired history through bounded synchronous DELETEs, yielding
@@ -1334,8 +1706,395 @@ export class ModelDeckService {
     return promise;
   }
 
+  /// Issue #701: drain OTLP metrics and events older than the 13-month bound
+  /// through the same bounded, yielding shape as request usage.
+  pruneOtelHistory() {
+    if (this.otelHistoryPrunePromise) return this.otelHistoryPrunePromise;
+    const cutoff = new Date(this.now() - OTEL_HISTORY_RETENTION_DAYS * DAY_MS).toISOString();
+    const promise = (async () => {
+      const counts = { otel_metrics: 0, otel_events: 0 };
+      try {
+        for (const table of Object.keys(counts)) {
+          while (true) {
+            const pruned = this.store.pruneOtelHistoryBatch(table, {
+              cutoff,
+              batchSize: OTEL_HISTORY_PRUNE_BATCH_SIZE,
+            });
+            counts[table] += pruned;
+            if (pruned < OTEL_HISTORY_PRUNE_BATCH_SIZE) break;
+            await this.yieldToServeLoop();
+          }
+        }
+      } finally {
+        this.logOtelHistoryPrune(counts);
+      }
+      return counts;
+    })();
+    this.otelHistoryPrunePromise = promise;
+    const clear = () => {
+      if (this.otelHistoryPrunePromise === promise) this.otelHistoryPrunePromise = null;
+    };
+    void promise.then(clear, clear);
+    return promise;
+  }
+
+  /// Issue #701: after the prunes, give freed pages back to the filesystem
+  /// a bounded chunk per turn, yielding between chunks, until none remain.
+  reclaimFreePages() {
+    if (this.freePageReclaimPromise) return this.freePageReclaimPromise;
+    const promise = (async () => {
+      let passes = 0;
+      let remaining = 0;
+      while (true) {
+        const before = this.store.freePageCount();
+        if (before <= 0) break;
+        remaining = this.store.reclaimFreePages();
+        passes += 1;
+        if (remaining <= 0) break;
+        await this.yieldToServeLoop();
+        // Shutdown is waiting on this promise; leave the rest for tomorrow.
+        if (!this.usageSnapshotPruneStarted) break;
+      }
+      this.logFreePageReclaim(passes, remaining);
+      return passes;
+    })();
+    this.freePageReclaimPromise = promise;
+    const clear = () => {
+      if (this.freePageReclaimPromise === promise) this.freePageReclaimPromise = null;
+    };
+    void promise.then(clear, clear);
+    return promise;
+  }
+
+  /// Quarantine has no historical timestamp index. Scan at most one batch of
+  /// receipts per turn, including survivors, so upgrading never needs a large
+  /// index build or a single transaction over the old raw-JSON backlog.
+  pruneOtelQuarantine() {
+    if (this.otelQuarantinePrunePromise) return this.otelQuarantinePrunePromise;
+    const cutoff = new Date(this.now() - OTEL_QUARANTINE_RETENTION_DAYS * DAY_MS).toISOString();
+    const promise = (async () => {
+      const startedAt = this.now();
+      const autoCheckpointPages = this.store.walAutoCheckpointPages();
+      let total = 0;
+      let cursor = {};
+      let batches = 0;
+      try {
+        // A DELETE must not synchronously checkpoint a large upgrade backlog.
+        // Give reads a timer turn before each batch and each passive checkpoint.
+        this.store.setWalAutoCheckpointPages(0);
+        while (true) {
+          cursor = this.store.pruneOtelQuarantineBatch({ cutoff, ...cursor });
+          total += cursor.deleted;
+          batches += 1;
+          if (cursor.scanned < OTEL_QUARANTINE_PRUNE_BATCH_SIZE) break;
+          await new Promise((resolve) => this.setTimeout(resolve, OTEL_QUARANTINE_PRUNE_PAUSE_MS));
+          if (batches % OTEL_QUARANTINE_CHECKPOINT_BATCHES === 0) {
+            this.store.checkpointWal();
+            await new Promise((resolve) => this.setTimeout(resolve, OTEL_QUARANTINE_PRUNE_PAUSE_MS));
+          }
+        }
+        if (total > 0) {
+          await new Promise((resolve) => this.setTimeout(resolve, OTEL_QUARANTINE_PRUNE_PAUSE_MS));
+          this.store.checkpointWal();
+        }
+      } finally {
+        this.store.setWalAutoCheckpointPages(autoCheckpointPages);
+      }
+      this.logOtelQuarantinePrune(total, this.now() - startedAt);
+      return total;
+    })();
+    this.otelQuarantinePrunePromise = promise;
+    const clear = () => {
+      if (this.otelQuarantinePrunePromise === promise) this.otelQuarantinePrunePromise = null;
+    };
+    void promise.then(clear, clear);
+    return promise;
+  }
+
+  // -------------------------------------------------------------------------
+  // Issue #788 — remote decks read the pool host's status page.
+  poolHubState() {
+    const settings = this.store.getSettings();
+    if (this.autoRefreshStarted && !this.demoFixtures && !this.poolHubStopped
+      && settings.proxyRole === 'remote' && settings.poolHubUrl && !this.poolHubRequest) {
+      // Switching from one polled URL to another is the settings PUT's to
+      // apply, since it can still roll back; a state read only starts polling
+      // when nothing is polled yet, or catches up an overdue poll.
+      if (!this.poolHubUrl) this.reschedulePoolHub(settings);
+      else if (settings.poolHubUrl === this.poolHubUrl && (this.poolHubStatus.lastAttemptAt === null
+        || this.now() - Date.parse(this.poolHubStatus.lastAttemptAt) >= POOL_HUB_POLL_MS)) {
+        // Timers may remain asleep after wake; state reads recover one overdue poll.
+        void this.readPoolHub();
+      }
+    }
+    return { role: settings.proxyRole, ...(settings.proxyRole === 'remote' && settings.poolHubUrl ? {
+      hub: { url: settings.poolHubUrl, ...(settings.poolHubUrl === this.poolHubUrl
+        ? this.poolHubStatus : { lastAttemptAt: null, lastAnsweredAt: null, lastFailedAt: null, lastReadOk: null }) },
+    } : {}) };
+  }
+
+  stopPoolHub() {
+    if (this.poolHubTimer != null) this.clearTimeout(this.poolHubTimer);
+    this.poolHubTimer = null;
+    this.poolHubRequest?.abort();
+    this.poolHubRequest = null;
+    this.poolHubUrl = '';
+  }
+
+  reschedulePoolHub(settings = this.store.getSettings()) {
+    if (this.poolHubStopped || this.demoFixtures) return;
+    const url = settings.proxyRole === 'remote' ? settings.poolHubUrl : '';
+    if (url === this.poolHubUrl) {
+      // A failed combined PUT may have retired an in-flight read before
+      // restoring this URL. Resume it without discarding its last answer.
+      if (url && !this.poolHubRequest && this.poolHubTimer == null) void this.readPoolHub();
+      return;
+    }
+    this.stopPoolHub();
+    this.poolHubStatus = { lastAttemptAt: null, lastAnsweredAt: null, lastFailedAt: null, lastReadOk: null };
+    this.poolHubFailed = false;
+    this.poolHubPool = null;
+    this.poolHubUsage = null;
+    this.poolHubRefreshing = false;
+    this.poolHubUrl = url;
+    if (url) void this.readPoolHub();
+  }
+
+  /// Issue #873: a person opened this Mac's deck. The usage page is told, since
+  /// it reads Google's limits only then; the minute poll never says so. True
+  /// while the page is still reading.
+  async deckOpened() {
+    if (!this.poolHubUrl) return { refreshing: false };
+    this.poolHubOpened = true;
+    await this.readPoolHub();
+    // A read already on its way had left without the note, so send it now.
+    if (this.poolHubOpened) await this.readPoolHub();
+    return { refreshing: this.poolHubRefreshing };
+  }
+
+  /// One read at a time; a second caller waits for the one on its way.
+  readPoolHub() {
+    if (!this.poolHubRequest) this.poolHubReading = this.readPoolHubNow();
+    return this.poolHubReading;
+  }
+
+  async readPoolHubNow() {
+    const url = this.poolHubUrl;
+    const current = () => {
+      const settings = this.store.getSettings();
+      return this.poolHubUrl === url && settings.proxyRole === 'remote' && settings.poolHubUrl === url;
+    };
+    if (this.poolHubStopped || this.demoFixtures || !url || !current() || this.poolHubRequest) return;
+    if (this.poolHubTimer != null) this.clearTimeout(this.poolHubTimer);
+    this.poolHubTimer = null;
+    const controller = new AbortController();
+    this.poolHubRequest = controller;
+    const opened = this.poolHubOpened;
+    this.poolHubOpened = false;
+    this.poolHubRefreshing = false;
+    this.poolHubStatus.lastAttemptAt = new Date(this.now()).toISOString();
+    const timeout = this.setTimeout(() => controller.abort(), 10_000);
+    timeout?.unref?.();
+    let onAbort;
+    const aborted = new Promise((_, reject) => {
+      onAbort = () => reject(new Error('hub read aborted'));
+      controller.signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      const read = async () => {
+        // The page serves its status at the root; a path in poolHubUrl is the
+        // browser address only (CodeRabbit, PR #794).
+        const response = await this.poolHubFetch(new URL('/api/status', url).toString(), {
+          method: 'GET', redirect: 'error', credentials: 'omit', signal: controller.signal,
+          ...(opened ? { headers: { 'X-ModelDeck-Opened': '1' } } : {}),
+        });
+        if (controller.signal.aborted || !response.ok || !response.body) {
+          void response.body?.cancel().catch(() => {});
+          throw new Error('hub response unavailable');
+        }
+        const reader = response.body.getReader();
+        const cancel = () => { void reader.cancel().catch(() => {}); };
+        controller.signal.addEventListener('abort', cancel, { once: true });
+        const chunks = [];
+        let size = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            size += value.byteLength;
+            if (size > 64 * 1024) throw new Error('hub response too large');
+            chunks.push(Buffer.from(value));
+          }
+        } finally {
+          controller.signal.removeEventListener('abort', cancel);
+          cancel();
+          reader.releaseLock();
+        }
+        const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (!data || !isIso8601Timestamp(data.generatedAt) || !Array.isArray(data.sources)
+          || !data.sources.every((source) => source && typeof source.name === 'string'
+            && typeof source.reachable === 'boolean'
+            && (source.readAt === null || isIso8601Timestamp(source.readAt))
+            && (source.ok === undefined || typeof source.ok === 'boolean'))) {
+          throw new Error('invalid hub status');
+        }
+        // Issue #827: an older page sends no pool block; a malformed one
+        // fails the whole read rather than show half a pool.
+        const pool = data.pool === undefined ? null : parsePoolHubRecord(data.pool);
+        // Issue #836: the same holds for the page's usage block.
+        const usage = data.usage === undefined ? null : parsePoolHubUsage(data.usage);
+        return { ok: data.sources.some((source) => source.ok ?? source.reachable), pool, usage, refreshing: data.refreshing === true };
+      };
+      const { ok, pool, usage, refreshing } = await Promise.race([read(), aborted]);
+      if (this.poolHubRequest !== controller || !current()) return;
+      this.poolHubStatus.lastAnsweredAt = new Date(this.now()).toISOString();
+      this.poolHubStatus.lastReadOk = ok;
+      // A hub clock running ahead cannot make a record outlive its receipt.
+      this.poolHubPool = pool && { ...pool, readAt: Math.min(pool.readAt, this.now()) };
+      this.poolHubUsage = usage && { ...usage, readAt: Math.min(usage.readAt, this.now()) };
+      this.poolHubRefreshing = refreshing;
+      this.recordPoolHubFailure(!ok);
+    } catch {
+      if (this.poolHubRequest === controller && current()) {
+        this.poolHubPool = null;
+        this.poolHubUsage = null;
+        this.poolHubStatus.lastFailedAt = new Date(this.now()).toISOString();
+        this.recordPoolHubFailure(true);
+      }
+    } finally {
+      this.clearTimeout(timeout);
+      controller.signal.removeEventListener('abort', onAbort);
+      controller.abort();
+      if (this.poolHubRequest === controller) {
+        this.poolHubRequest = null;
+        if (current()) {
+          const timer = this.setTimeout(() => {
+            if (this.poolHubTimer !== timer) return;
+            this.poolHubTimer = null;
+            void this.readPoolHub();
+          }, this.poolHubRefreshing ? POOL_HUB_SOON_MS : POOL_HUB_POLL_MS);
+          this.poolHubTimer = timer;
+          this.poolHubTimer?.unref?.();
+        }
+      }
+    }
+  }
+
+  /// Issue #827: the hub's pool members by `provider:tag`, or null when this
+  /// Mac must show no pool data: not remote, no answer, the page's own read
+  /// of its daemon failing, or a record 10 minutes old or more (counted from
+  /// its own time or its arrival here, whichever is earlier).
+  poolHubMembers(settings = this.store.getSettings()) {
+    const pool = this.poolHubPool;
+    if (!pool || settings.proxyRole !== 'remote' || !settings.poolHubUrl
+      || settings.poolHubUrl !== this.poolHubUrl || this.poolHubStatus.lastReadOk !== true) return null;
+    return this.now() - pool.readAt < POOL_HUB_FRESH_MS ? pool.members : null;
+  }
+
+  /// Issue #827: put the hub's pool record on matching remote accounts. The
+  /// match is the identity tag, never the label; a tag the hub lists twice
+  /// matches nothing. Repair stays on the hub, so it is offered as unavailable.
+  applyPoolHubFields(accounts) {
+    const remote = this.proxyRoleRemote();
+    const members = remote ? this.poolHubMembers() : null;
+    if (!members) return;
+    for (const account of accounts) {
+      const identity = this.proxyPoolIdentityFor(account);
+      const entry = identity && members.get(`${identity.provider}:${poolMemberTag(identity.provider, identity.value)}`);
+      if (!entry) continue;
+      account.proxyPool = 'member';
+      if (entry.weight != null) account.proxyWeight = entry.weight;
+      if (entry.fableExcluded) account.proxyFableExcluded = true;
+      if (entry.credential) account.proxyCredential = entry.credential;
+      if (entry.credential && entry.credentialDetail) account.proxyCredentialDetail = entry.credentialDetail;
+      account.proxyRelogin = { available: false, reason: remote.reason };
+    }
+  }
+
+  /// Issue #836: usage rows with the usage page's readings on matching remote
+  /// Claude accounts, each replacing this Mac's own row of the same scope
+  /// only when it is newer. Same freshness rule as the pool record; the match
+  /// is a tag of the email or the Claude account id, never the label. Rows
+  /// from the page carry `source: 'pool-hub'` and the page's own source name.
+  /// The page's usage block while it is fresh and from the hub this Mac
+  /// uses, else null.
+  freshPoolHubUsage() {
+    const settings = this.store.getSettings();
+    const hub = this.poolHubUsage;
+    if (!hub || !this.proxyRoleRemote(settings) || !settings.poolHubUrl || settings.poolHubUrl !== this.poolHubUrl
+      || this.poolHubStatus.lastReadOk !== true || this.now() - hub.readAt >= POOL_HUB_FRESH_MS) return null;
+    return hub;
+  }
+
+  /// #868: the page cards no account on this Mac matches (a Team seat,
+  /// another machine's folder), so the deck lists every card the page has.
+  /// Read-only: an id no store lookup can find, and usage rows only.
+  poolHubPageCards(accounts) {
+    const hub = this.freshPoolHubUsage();
+    if (!hub?.cards) return [];
+    // A card stays listed unless an account here takes its numbers; one the
+    // match skips as ambiguous would otherwise show nowhere (#869 review).
+    const matched = new Set(accounts.map((a) => poolHubMatch(hub, a)).filter(Boolean));
+    // Two cards can share a first tag (#869 review); a suffix keeps ids unique.
+    const ids = new Set();
+    const rowsOf = (id, windows) => dropLeftBehind(windows.filter((w) => Date.parse(w.observedAt) <= this.now() + 5 * 60_000)
+      .map((w) => poolHubRow(id, w.scope, w)), this.now());
+    const unique = (base) => {
+      let id = base;
+      for (let n = 2; ids.has(id); n++) id = `${base}:${n}`;
+      ids.add(id);
+      return id;
+    };
+    const claude = hub.cards.filter((card) => !matched.has(card.windows)).map((card) => {
+      const id = unique(`page:${card.matches[0].slice(0, 12)}`);
+      return { id, provider: 'claude', label: card.label ?? 'Usage page card', team: card.team, usage: rowsOf(id, card.windows) };
+    });
+    // #871: the page's own cards, listed whole and never matched to an account.
+    return [...claude, ...hub.planCards.map((card) => {
+      const id = unique(`page:${card.provider}:${card.id.slice(0, 12)}`);
+      return { id, provider: card.provider, label: card.label, team: false, ...(card.plan ? { plan: card.plan } : {}), ...(card.problem ? { problem: card.problem } : {}), ...(card.email ? { email: card.email } : {}), usage: rowsOf(id, card.windows) };
+    })];
+  }
+
+  withPoolHubUsage(usage, accounts) {
+    const hub = this.freshPoolHubUsage();
+    if (!hub) return usage;
+    const rows = [...usage];
+    for (const account of accounts) {
+      const windows = poolHubMatch(hub, account);
+      if (!windows) continue;
+      for (const w of windows) {
+        const observedAt = Date.parse(w.observedAt);
+        if (observedAt > this.now() + 5 * 60_000) continue;
+        // Spellings of one window ('week', 'weekly') are one row (#836 review).
+        const key = usageWindowKey(w.scope);
+        const index = rows.findIndex((row) => row.accountId === account.id && usageWindowKey(row.scope) === key);
+        // An equal reading is the page's copy of this Mac's own; take it so the
+        // card names its source instead of the pool line (#847).
+        if (index >= 0 && observedAt < Date.parse(rows[index].observedAt)) continue;
+        const row = poolHubRow(account.id, index >= 0 ? rows[index].scope : w.scope, w);
+        if (index >= 0) rows[index] = row;
+        else rows.push(row);
+      }
+    }
+    return dropLeftBehind(rows, this.now());
+  }
+
+  recordPoolHubFailure(failed) {
+    if (failed && !this.poolHubFailed) this.logPoolHub('[modeldeck] pool hub status read failed');
+    this.poolHubFailed = failed;
+  }
+
   // -------------------------------------------------------------------------
   // Issue #338 — sole CLIProxyAPI usage-queue consumer.
+
+  // Issue #784: a local forwarder does not make this Mac the pool host.
+  proxyRoleRemote(settings = this.store.getSettings()) {
+    return settings.proxyRole === 'remote' ? {
+      code: 'proxy-role-remote',
+      reason: 'This Mac uses the proxy pool on another machine; manage it there.',
+    } : null;
+  }
 
   /// This lifecycle is independent of provider auto-refresh. Enabling starts
   /// with one immediate pull, then schedules from completion so slow pulls or
@@ -1357,7 +2116,7 @@ export class ModelDeckService {
 
   async rescheduleUsageQueueConsumer(settings = this.store.getSettings(), { guardChecked = false } = {}) {
     if (!this.usageQueueConsumerStarted) return;
-    const enabled = settings.usageQueueConsumerEnabled === true;
+    const enabled = settings.usageQueueConsumerEnabled === true && !this.proxyRoleRemote(settings);
     // Ordinary settings PUTs must not create extra destructive reads.
     if (enabled === this.usageQueueConsumerScheduledEnabled) {
       // A blocked/unknown enable can be retried after the operator unloads
@@ -1378,7 +2137,8 @@ export class ModelDeckService {
     if (enabled) {
       const guard = guardChecked ? this.usageQueueGuard : await this.refreshUsageQueueGuard();
       if (!this.usageQueueConsumerStarted || generation !== this.usageQueueConsumerGeneration) return;
-      if (guard.status !== 'clear') {
+      if (guard.status !== 'clear' || this.proxyRoleRemote()
+        || !this.store.getSettings().usageQueueConsumerEnabled) {
         this.usageQueueConsumerScheduledEnabled = false;
         return;
       }
@@ -1450,12 +2210,14 @@ export class ModelDeckService {
   }
 
   usageQueueStatus(settings = this.store.getSettings()) {
+    const remote = this.proxyRoleRemote(settings);
     return {
       configured: settings.usageQueueConsumerEnabled === true,
-      running: this.usageQueueConsumerScheduledEnabled === true,
+      running: !remote && this.usageQueueConsumerScheduledEnabled === true,
       inFlight: this.usageQueueConsumerPromise != null,
       guard: { ...this.usageQueueGuard },
       lastPull: this.usageQueueLastPull,
+      ...remote,
     };
   }
 
@@ -1463,7 +2225,7 @@ export class ModelDeckService {
     // Re-read the persisted gate at the moment of every destructive pull. The
     // API normally calls rescheduleUsageQueueConsumer immediately, but this
     // guard also makes direct Store changes fail closed.
-    if (!this.store.getSettings().usageQueueConsumerEnabled) {
+    if (this.proxyRoleRemote() || !this.store.getSettings().usageQueueConsumerEnabled) {
       this.usageQueueConsumerScheduledEnabled = false;
       return;
     }
@@ -1484,7 +2246,7 @@ export class ModelDeckService {
       if (!this.usageQueueConsumerStarted
         || generation !== this.usageQueueConsumerGeneration) return;
       const settings = this.store.getSettings();
-      if (!settings.usageQueueConsumerEnabled) {
+      if (this.proxyRoleRemote(settings) || !settings.usageQueueConsumerEnabled) {
         this.usageQueueConsumerScheduledEnabled = false;
         return;
       }
@@ -1501,7 +2263,10 @@ export class ModelDeckService {
   pullUsageQueue() {
     if (this.usageQueueConsumerPromise) return this.usageQueueConsumerPromise;
     const promise = Promise.resolve().then(async () => {
+      const remote = this.proxyRoleRemote();
+      if (remote) return { skipped: true, ...remote };
       const result = await this.usageQueueConsumer.pull();
+      if (result?.skipped) return result;
       this.usageQueueLastPull = {
         at: new Date(this.now()).toISOString(),
         records: Number(result?.records || 0),
@@ -1600,17 +2365,26 @@ export class ModelDeckService {
   runWarehouseIngestPass() {
     if (this.warehouseIngestPromise) return this.warehouseIngestPromise;
     const promise = (async () => {
+      if (this.codexProfilesMigrationPromise) await this.codexProfilesMigrationPromise;
+      if (this.codexProfilesMigrationBlocked) return;
+      this.warehouseIngestActive = true;
       const startedAt = new Date(this.now()).toISOString();
       const jobs = [
         ['transcriptArchive', () => this.ingestTranscriptArchive({
           store: this.store,
           directory: this.claudeProfilesDir,
-          extraRoots: this.store.getSettings().extraClaudeScanRoots,
+          extraRoots: [
+            ...this.store.getSettings().extraClaudeScanRoots,
+            ...(!this.isProviderManaged('claude') ? this.store.listAccounts().filter((account) => account.provider === 'claude')
+              .map((account) => ({ path: this.providerProfileRef(account), profileSlug: account.id })) : []),
+          ],
           machine: this.warehouseIngestMachine,
         })],
         ['codexRollouts', () => this.ingestCodexRollouts({
           store: this.store,
           profilesRoot: this.codexProfilesDir,
+          profileHomes: !this.isProviderManaged('codex') ? this.store.listAccounts().filter((account) => account.provider === 'codex')
+            .map((account) => ({ path: this.providerProfileRef(account), profileSlug: account.id })) : [],
           machine: this.warehouseIngestMachine,
         })],
         ...(this.grokSessionsDir ? [['grokSessions', () => this.ingestGrokSessions({
@@ -1651,7 +2425,7 @@ export class ModelDeckService {
     })();
     this.warehouseIngestPromise = promise;
     const clear = () => {
-      if (this.warehouseIngestPromise === promise) this.warehouseIngestPromise = null;
+      if (this.warehouseIngestPromise === promise) { this.warehouseIngestPromise = null; this.warehouseIngestActive = false; }
     };
     void promise.then(clear, clear);
     return promise;
@@ -1675,6 +2449,7 @@ export class ModelDeckService {
   /// account id and filesystem diagnosis; profile document bytes are never
   /// returned or logged.
   async reconcileClaudeProfileExplainers() {
+    if (!this.isProviderManaged('claude')) return [];
     const reconciled = [];
     for (const account of this.store.listAccounts()) {
       if (account.provider !== 'claude') continue;
@@ -1982,6 +2757,7 @@ export class ModelDeckService {
   /// user's chained statusLine and the original pre-install backup survive.
   /// Per-account best effort — one unreadable profile never blocks the rest.
   async reconcileClaudeStatuslineInstalls() {
+    if (!this.isProviderManaged('claude')) return [];
     const repaired = [];
     for (const account of this.store.listAccounts()) {
       if (account.provider !== 'claude') continue;
@@ -2016,6 +2792,8 @@ export class ModelDeckService {
   /// idempotent (re-install refreshes paths without stacking tees or
   /// clobbering the original backup).
   async installClaudeStatusline(accountId) {
+    this.requireManaged('claude');
+    this.assertNoProviderManagement('claude');
     const account = this.store.getAccount(accountId);
     if (!account) throw new Error('account not found');
     if (account.provider !== 'claude') {
@@ -2104,6 +2882,8 @@ export class ModelDeckService {
   /// user already replaced our tee themselves. The capture file and backup
   /// are removed either way; stored snapshots stay (history is history).
   async uninstallClaudeStatusline(accountId) {
+    this.requireManaged('claude');
+    this.assertNoProviderManagement('claude');
     const account = this.store.getAccount(accountId);
     if (!account) throw new Error('account not found');
     if (account.provider !== 'claude') {
@@ -2172,6 +2952,7 @@ export class ModelDeckService {
   /// for a fresh file) — a statusline render sourcing settings mid-write
   /// must never see a torn document.
   async writeClaudeProfileSettings(settingsPath, content) {
+    this.requireManaged('claude');
     let mode = 0o600;
     try { mode = (await fs.promises.stat(settingsPath)).mode & 0o777; }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -2215,22 +2996,33 @@ export class ModelDeckService {
   // guard, filesystem transaction discipline, and persisted outcome; these
   // service methods keep the HTTP layer free of storage knowledge.
   enableSharedScope(options) {
+    this.requireManaged('claude');
+    this.assertNoProviderManagement('claude');
     return this.sharedScope.enable(options);
   }
 
   disableSharedScope(options) {
+    this.requireManaged('claude');
+    this.assertNoProviderManagement('claude');
     return this.sharedScope.disable(options);
   }
 
   applySharedScopeSettings(previous, settings) {
+    if (previous.sharedUserScopeEnabled !== settings.sharedUserScopeEnabled) {
+      this.requireManaged('claude');
+      this.assertNoProviderManagement('claude');
+    }
     return this.sharedScope.applySettings(previous, settings);
   }
 
   reconcileSharedScope(options) {
+    this.requireManaged('claude');
+    this.assertNoProviderManagement('claude');
     return this.sharedScope.reconcile(options);
   }
 
   async accountProfileSetChanged() {
+    if (!this.isProviderManaged('claude') || this.providerTakeovers.has('claude')) return;
     try { return await this.sharedScope.profileSetChanged(); }
     catch (error) {
       if (error?.statusCode !== 409) throw error;
@@ -2239,6 +3031,7 @@ export class ModelDeckService {
   }
 
   async accountDetachProfile(account) {
+    if (!this.isProviderManaged(account?.provider)) return;
     try { return await this.sharedScope.detachProfile(account); }
     catch (error) {
       if (error?.statusCode !== 409) throw error;
@@ -2411,8 +3204,26 @@ export class ModelDeckService {
       if (!enabledIds.has(accountId)) this.accountRefreshErrors.delete(accountId);
     }
     for (const result of results) {
+      // #847 review: a disabled-read refusal neither sets nor clears an
+      // account's refresh error, so an expired sign-in stays expired.
+      if (result.readsOff) continue;
       if (result.ok) this.accountRefreshErrors.delete(result.accountId);
       else this.accountRefreshErrors.set(result.accountId, { message: result.error, at });
+      if (result.ok) {
+        // Issue #724: a successful refresh is the daemon's post-login proof;
+        // clear the stale automatic-renewal failure streak immediately.
+        const account = this.store.getAccount(result.accountId);
+        const renewal = account?.metadata?.claudeRenewal;
+        if (account?.provider === 'claude' && Number.isInteger(renewal?.consecutiveFailures) && renewal.consecutiveFailures > 0) {
+          this.store.saveAccount({
+            ...account,
+            metadata: {
+              ...account.metadata,
+              claudeRenewal: { ...renewal, consecutiveFailures: 0 },
+            },
+          });
+        }
+      }
     }
     const after = this.signInRequiredByRefreshError();
     const changed = after.size !== before.size || [...after].some((id) => !before.has(id));
@@ -2429,13 +3240,15 @@ export class ModelDeckService {
     const results = await Promise.all(accounts.map(async (account) => {
       await this.refreshClaudeProfileMetadata(account).catch(() => {});
       try {
-        const snapshots = await this.fetchClaude({ claudeConfigDir: account.profileRef, profilesDir: this.claudeProfilesDir });
+        this.requireClaudeHomeVerified(account);
+        const snapshots = await this.fetchClaude({ claudeConfigDir: account.profileRef, ...this.providerReadOptions(account) });
+        this.requireClaudeHomeVerified(account);
         this.rememberClaudeCredentialExpiry(account.id, snapshots);
         for (const snapshot of snapshots) this.store.recordUsage(account.id, snapshot);
         refreshedSnapshots.set(account.id, snapshots);
         return { accountId: account.id, ok: true, snapshotCount: snapshots.length };
       } catch (error) {
-        return { accountId: account.id, ok: false, error: error.message };
+        return { accountId: account.id, ok: false, error: error.message, ...readsOffMark(error) };
       }
     }));
     const enabledIds = new Set(accounts.map((account) => account.id));
@@ -2473,23 +3286,41 @@ export class ModelDeckService {
     } catch { /* The linter reports an unavailable stored fact instead of breaking refresh. */ }
   }
 
+  /// #847: false when this Mac is set to take usage only from what the
+  /// provider programs hand over, never by reading a stored sign-in.
+  providerUsageReadsAllowed() {
+    return this.store.getSettings().providerUsageReadsEnabled !== false;
+  }
+
+  assertProviderUsageReadsAllowed() {
+    if (!this.providerUsageReadsAllowed()) {
+      throw Object.assign(serviceError('ModelDeck is set not to read stored sign-ins on this Mac (providerUsageReadsEnabled is off).', 409), {
+        code: PROVIDER_USAGE_READS_OFF,
+      });
+    }
+  }
+
   async refreshClaudeAccount(accountId) {
+    if (!this.providerUsageReadsAllowed()) return null;
     const account = this.store.getAccount(accountId);
     if (!account || account.provider !== 'claude' || !account.enabled) return null;
     await this.refreshClaudeProfileMetadata(account).catch(() => {});
+    if (!this.providerUsageReadsAllowed()) return null;
     let result;
     const refreshedSnapshots = new Map();
     try {
+      this.requireClaudeHomeVerified(account);
       const snapshots = await this.fetchClaude({
         claudeConfigDir: account.profileRef,
-        profilesDir: this.claudeProfilesDir,
+        ...this.providerReadOptions(account),
       });
+      this.requireClaudeHomeVerified(account);
       this.rememberClaudeCredentialExpiry(account.id, snapshots);
       for (const snapshot of snapshots) this.store.recordUsage(account.id, snapshot);
       refreshedSnapshots.set(account.id, snapshots);
       result = { accountId: account.id, ok: true, snapshotCount: snapshots.length };
     } catch (error) {
-      result = { accountId: account.id, ok: false, error: error.message };
+      result = { accountId: account.id, ok: false, error: error.message, ...readsOffMark(error) };
     }
     const enabled = this.store.listAccounts()
       .filter((item) => item.provider === 'claude' && item.enabled);
@@ -2516,18 +3347,25 @@ export class ModelDeckService {
   }
 
   async refreshClaudeProfileMetadata(account) {
-    const [rateLimitTier, profileIdentity] = await Promise.all([
+    const [rateLimitTier, displayName, profileIdentity] = await Promise.all([
       this.readClaudeTier({ claudeConfigDir: account.profileRef }),
+      this.readClaudePlanName({ claudeConfigDir: account.profileRef }),
       this.readClaudeIdentity({ claudeConfigDir: account.profileRef }),
     ]);
     // Rebase on the freshest record after the awaits: a reset-identity that
     // landed mid-read must not be undone by saving a pre-reset snapshot.
-    const latest = this.store.getAccount(account.id) ?? account;
+    const latest = this.store.getAccount(account.id);
+    if (!latest || latest.profileRef !== account.profileRef) return latest ?? account;
     const metadata = { ...latest.metadata };
     const currentPlan = metadata.claudePlan || {};
-    if (rateLimitTier) metadata.claudePlan = {
+    // Issue #825: the plan name saves even without a tier code; a fresh tier
+    // read with no name clears a stale one.
+    if (rateLimitTier || displayName) metadata.claudePlan = {
       subscriptionType: currentPlan.subscriptionType ?? null,
-      rateLimitTier,
+      rateLimitTier: rateLimitTier || currentPlan.rateLimitTier || null,
+      ...((displayName || (!rateLimitTier && currentPlan.displayName))
+        ? { displayName: displayName || currentPlan.displayName }
+        : {}),
     };
     // Backfill only: a recorded identity is the onboarding-time truth the
     // verifier checks against. Overwriting it from the live profile would
@@ -2547,14 +3385,14 @@ export class ModelDeckService {
     // call does not author — #522's ownership record, and the narrow
     // claudeRenewal/claudePlan windows for free.
     const authored = [];
-    if (rateLimitTier) authored.push('claudePlan');
+    if (rateLimitTier || displayName) authored.push('claudePlan');
     if (identitySource) authored.push('claudeAccountUuid', 'identitySource');
+    const current = this.store.getAccount(account.id);
+    if (!current || current.profileRef !== account.profileRef) return current ?? account;
     const rebased = this.mergeDaemonMetadataAtPersist(latest.id, metadata, authored);
     if (identity === latest.identity && JSON.stringify(rebased) === JSON.stringify(latest.metadata)) return latest;
     return this.store.saveAccount({
-      id: latest.id, provider: latest.provider, label: latest.label,
-      profileRef: latest.profileRef, identity, color: latest.color,
-      enabled: latest.enabled, metadata: rebased,
+      ...current, identity, metadata: rebased,
     });
   }
 
@@ -2599,6 +3437,7 @@ export class ModelDeckService {
   }
 
   async importClaudeSwapProfiles(selections) {
+    this.requireManaged('claude');
     const imported = await this.migrateClaude({ selections, profilesDir: this.claudeProfilesDir });
     const saved = [];
     try {
@@ -2619,6 +3458,7 @@ export class ModelDeckService {
         saved.push(account);
       }
       await this.accountProfileSetChanged();
+      for (const account of saved) await this.reconcileCreatedProfileTranscripts(account);
       return saved;
     } catch (error) {
       for (const account of saved) this.store.deleteAccount(account.id);
@@ -2687,6 +3527,8 @@ export class ModelDeckService {
   }
 
   async adoptClaudeLegacyHome(accountId, { mode = 'adopt' } = {}) {
+    this.requireManaged('claude');
+    this.assertNoProviderManagement('claude');
     if (mode !== 'adopt' && mode !== 'fresh') {
       const error = new Error(`unknown legacy adoption mode: ${mode}`);
       error.statusCode = 400;
@@ -2700,8 +3542,9 @@ export class ModelDeckService {
       throw error;
     }
     this.beginClaudeActivation(accountId);
+    let adopted;
     try {
-      return await this.withClaudeActivationLock(async () => {
+      adopted = await this.withClaudeActivationLock(async () => {
         const latest = this.store.getAccount(accountId);
         if (!latest) throw new Error('account not found');
         if (!latest.enabled) throw new Error('account is disabled');
@@ -2829,7 +3672,7 @@ export class ModelDeckService {
         if (await fs.promises.lstat(backupPath).then(() => true, () => false)) {
           throw new Error(`legacy Claude backup destination already exists: ${backupPath}`);
         }
-        await fs.promises.rename(this.claudeActiveLink, backupPath);
+        await this.moveLegacyHome(this.claudeActiveLink, backupPath);
         try {
           await this.activateClaude({ profileRef: latest.profileRef, activeLink: this.claudeActiveLink, profilesDir: this.claudeProfilesDir });
         } catch (error) {
@@ -2839,7 +3682,7 @@ export class ModelDeckService {
           // user's real home is sitting at the backup path and the error is
           // the only place that can say so.
           try {
-            await fs.promises.rename(backupPath, this.claudeActiveLink);
+            await this.moveLegacyHome(backupPath, this.claudeActiveLink);
           } catch {
             throw new Error(
               `${errorMessage(error)} — your previous Claude setup is preserved at ${backupPath}; `
@@ -2870,7 +3713,7 @@ export class ModelDeckService {
           let filesystemRestored = true;
           try {
             await fs.promises.unlink(this.claudeActiveLink);
-            await fs.promises.rename(backupPath, this.claudeActiveLink);
+            await this.moveLegacyHome(backupPath, this.claudeActiveLink);
           } catch {
             filesystemRestored = false;
           }
@@ -2893,6 +3736,8 @@ export class ModelDeckService {
     } finally {
       this.endClaudeActivation(accountId);
     }
+    adopted.warnings.push(...await this.reconcileAccountTranscripts(adopted.account));
+    return adopted;
   }
 
   // First-run trap seen in the field: with no provider CLI installed, step 1
@@ -2916,44 +3761,441 @@ export class ModelDeckService {
     }
   }
 
-  async createClaudeAccount({ label, identity, purpose = '', color, isDefault = false } = {}) {
+  initializeProviderManagement() {
+    for (const provider of ['claude', 'codex']) {
+      if (this.store.getSettings()[`${provider}Managed`] !== null) continue;
+      const home = this[`${provider}ActiveLink`];
+      try {
+        if (!fs.lstatSync(home).isSymbolicLink()) continue;
+        const root = fs.realpathSync(this[`${provider}ProfilesDir`]);
+        const target = fs.realpathSync(home);
+        const relative = path.relative(root, target);
+        if (relative && !relative.startsWith('..') && !path.isAbsolute(relative)) {
+          this.store.saveSettings({ [`${provider}Managed`]: true });
+        }
+      } catch { /* Unknown ownership never grants permission to manage a home. */ }
+    }
+  }
+
+  isProviderManaged(provider) {
+    return this.store.getSettings()[`${provider}Managed`] === true;
+  }
+
+  requireManaged(provider) {
+    if (!this.isProviderManaged(provider)) {
+      throw Object.assign(new Error(`ModelDeck does not manage ~/.${provider}. Turn on Manage account switching in Settings first.`), {
+        code: 'not-managed', statusCode: 409,
+      });
+    }
+  }
+
+  providerProfileRef(account) {
+    if (this.isProviderManaged(account.provider)) {
+      return managedProfile(account.profileRef, this[`${account.provider}ProfilesDir`], account.provider);
+    }
+    const home = this[`${account.provider}ActiveLink`];
+    let canonicalHome = path.resolve(home);
+    try {
+      if (!fs.lstatSync(home).isDirectory()) throw new Error('The provider home must be a real directory.');
+      canonicalHome = fs.realpathSync(home);
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    const reference = fs.existsSync(account.profileRef) ? fs.realpathSync(account.profileRef) : path.resolve(account.profileRef);
+    if (reference !== canonicalHome) {
+      throw Object.assign(new Error('This account does not use the provider’s home folder.'), { code: 'not-managed', statusCode: 409 });
+    }
+    return canonicalHome;
+  }
+
+  providerReadOptions(account) {
+    if (!this.isProviderManaged(account.provider)) this.providerProfileRef(account);
+    return this.isProviderManaged(account.provider)
+      ? { profilesDir: this[`${account.provider}ProfilesDir`] }
+      : { unmanagedHome: this[`${account.provider}ActiveLink`] };
+  }
+
+  requireClaudeHomeVerified(account) {
+    this.assertNoProviderManagement('claude');
+    if (this.store.getAccount(account.id)?.metadata?.claudeHomeNeedsVerification) {
+      throw new Error('The Claude folder moved. Check this subscription’s sign-in before reading usage; sign in explicitly before refreshing.');
+    }
+  }
+
+  // A folder move changes Claude's macOS Keychain namespace. The provider's
+  // own sign-in verification must establish identity in the destination.
+  accountAfterHomeMove(account, profileRef) {
+    return { ...account, profileRef, metadata: {
+      ...account.metadata,
+      ...(account.provider === 'claude' && this.platform === 'darwin' ? { claudeHomeNeedsVerification: true } : {}),
+    } };
+  }
+
+  assertNoProviderManagement(provider) {
+    if (this.providerTakeovers.has(provider)) {
+      throw Object.assign(new Error('Account switching is being changed. Please wait for it to finish.'), { code: 'management-in-progress', statusCode: 409 });
+    }
+  }
+
+  assertProviderIdle(provider) {
+    if (this.providerManagementOperations.has(provider) || this.providerTakeovers.size > 0
+        || (provider === 'codex' && this.codexActivationCount > 0)
+        || (provider === 'claude' && (this.claudeRenewalPromise || this.claudeActivationAccountCounts.size
+          || this.claudeActivationSafetyFence || this.claudeProfileSettingsTails.size || this.sharedScope.operation))) {
+      throw Object.assign(new Error('Account work is in progress. Please wait for it to finish.'), { code: 'management-in-progress', statusCode: 409 });
+    }
+  }
+
+  async captureProviderEnvironment(provider) {
+    const files = {};
+    for (const file of [this[`${provider}ShellEnvFile`], this.configLintZshenvPath]) {
+      try {
+        const stat = await fs.promises.lstat(file);
+        if (!stat.isFile()) throw new Error('The terminal environment must be a real file.');
+        files[file] = { bytes: await fs.promises.readFile(file), mode: stat.mode & 0o777 };
+      } catch (error) { if (error.code !== 'ENOENT') throw error; files[file] = null; }
+    }
+    const pins = provider === 'claude' ? await this.captureClaudeScopePins() : null;
+    if (pins && (pins.shellPin === undefined || Object.values(pins.launchd ?? {}).some((value) => value === undefined))) {
+      throw new Error('The existing terminal environment could not be read. Account switching was not changed.');
+    }
+    return { files, pins };
+  }
+
+  async restoreProviderEnvironment(provider, captured) {
+    this.requireManaged(provider);
+    for (const [file, original] of Object.entries(captured.files)) {
+      if (original === null) await fs.promises.rm(file, { force: true });
+      else {
+        const temporary = `${file}.modeldeck-${crypto.randomUUID()}`;
+        try {
+          await fs.promises.writeFile(temporary, original.bytes, { mode: 0o600, flag: 'wx' });
+          await fs.promises.chmod(temporary, original.mode);
+          await fs.promises.rename(temporary, file);
+        } finally { await fs.promises.rm(temporary, { force: true }); }
+      }
+    }
+    // The file snapshot above already restored the shell pin, including its mode.
+    if (captured.pins) await this.restoreClaudeScopePins({ ...captured.pins, shellPin: undefined });
+  }
+
+  // Hold the provider reservation until both filesystem and record rollback finish.
+  async takeOverProvider(provider, continuation = async () => undefined) {
+    const accounts = this.store.listAccounts().filter((account) => account.provider === provider);
+    if (accounts.length > 1) throw Object.assign(new Error('Keep one registered account before enabling account switching.'), { statusCode: 409 });
+    if (!accounts.length) {
+      const previous = this.store.getSettings()[`${provider}Managed`];
+      this.store.saveSettings({ [`${provider}Managed`]: true });
+      try { return await continuation(); }
+      catch (error) { this.store.saveSettings({ [`${provider}Managed`]: previous }); throw error; }
+    }
+    const account = accounts[0];
+    this.providerProfileRef(account);
+    const home = this[`${provider}ActiveLink`];
+    const previous = this.store.getSettings()[`${provider}Managed`];
+    const environment = await this.captureProviderEnvironment(provider);
+    let profileRef;
+    let moved = false;
+    let originalMode;
+    let linked = false;
+    this.providerTakeovers.add(provider);
+    this.store.saveSettings({ [`${provider}Managed`]: true });
+    try {
+      profileRef = await (provider === 'claude' ? this.createClaudeProfile : this.createCodexProfile)({
+        profilesDir: this[`${provider}ProfilesDir`], profileName: account.label,
+      });
+      let exists = true;
+      try { await fs.promises.lstat(home); } catch (error) { if (error.code !== 'ENOENT') throw error; exists = false; }
+      if (exists) {
+        originalMode = (await fs.promises.lstat(home)).mode & 0o777;
+        await fs.promises.rmdir(profileRef);
+        await this.moveLegacyHome(home, profileRef);
+        moved = true;
+        await fs.promises.chmod(profileRef, 0o700);
+      }
+      if (provider === 'claude') await this.activateClaude({ profileRef, activeLink: home, profilesDir: this.claudeProfilesDir });
+      else await this.activateCodexProfile(profileRef);
+      linked = true;
+      this.store.saveAccount({ ...this.accountAfterHomeMove(account, profileRef), isDefault: true });
+      if (provider === 'claude') {
+        const pins = await this.scopeClaudeSecureStorage(profileRef);
+        if (pins.error) throw new Error(pins.error);
+      } else await this.writeCodexShellEnvFile(profileRef);
+      await this.installProviderShellHook(provider);
+      return await continuation();
+    } catch (error) {
+      try {
+        const currentLink = await fs.promises.lstat(home).catch((statError) => { if (statError.code !== 'ENOENT') throw statError; return null; });
+        if (linked || currentLink?.isSymbolicLink()) {
+          if (!currentLink?.isSymbolicLink() || fs.realpathSync(home) !== profileRef) throw new Error('The provider home changed during setup.');
+          await fs.promises.unlink(home);
+        }
+        if (moved) {
+          await this.moveLegacyHome(profileRef, home);
+          await fs.promises.chmod(home, originalMode);
+        }
+        else if (profileRef) await fs.promises.rmdir(profileRef).catch((cleanupError) => { if (cleanupError.code !== 'ENOENT') throw cleanupError; });
+        await this.restoreProviderEnvironment(provider, environment);
+        this.store.saveSettings({ [`${provider}Managed`]: previous });
+        this.store.saveAccount(account);
+      } catch (rollbackError) {
+        throw new Error(`Account switching could not be restored. Your files are preserved at ${moved ? profileRef : home}. ${rollbackError.message}`, { cause: error });
+      }
+      throw error;
+    } finally { this.providerTakeovers.delete(provider); }
+  }
+
+  async releaseProviderHome(provider) {
+    this.requireManaged(provider);
+    if (provider === 'claude') {
+      throw Object.assign(serviceError(CLAUDE_UNMANAGE_UNAVAILABLE_REASON, 409), { code: 'claude-unmanage-unavailable' });
+    }
+    const accounts = this.store.listAccounts().filter((account) => account.provider === provider);
+    if (accounts.length !== 1) throw Object.assign(new Error('Keep exactly one account to turn off account switching.'), { statusCode: 409 });
+    const account = accounts[0];
+    const profileRef = this.providerProfileRef(account);
+    const home = this[`${provider}ActiveLink`];
+    if (!fs.lstatSync(home).isSymbolicLink() || fs.realpathSync(home) !== profileRef) {
+      throw Object.assign(new Error('Activate the remaining account before turning off account switching.'), { statusCode: 409 });
+    }
+    const environment = await this.captureProviderEnvironment(provider);
+    let unlinked = false;
+    let moved = false;
+    try {
+      await fs.promises.unlink(home);
+      unlinked = true;
+      await this.moveLegacyHome(profileRef, home);
+      moved = true;
+      await updateProviderShellHook({ target: this.configLintZshenvPath, provider, remove: true });
+      await fs.promises.rm(this[`${provider}ShellEnvFile`], { force: true });
+      if (provider === 'claude') {
+        const launchd = environment.pins.launchd && Object.fromEntries(Object.keys(environment.pins.launchd).map((key) => [key, null]));
+        await this.restoreClaudeScopePins({ shellPin: null, secureStorage: { value: null, status: 'inactive' }, launchd });
+      }
+      this.store.saveAccount(this.accountAfterHomeMove(account, home));
+      this.store.saveSettings({ [`${provider}Managed`]: false });
+    } catch (error) {
+      try {
+        if (moved) await this.moveLegacyHome(home, profileRef);
+        if (unlinked) await fs.promises.symlink(profileRef, home, 'dir');
+        await this.restoreProviderEnvironment(provider, environment);
+        this.store.saveAccount(account);
+      } catch (rollbackError) {
+        throw new Error(`Account switching could not be restored. Your files remain at ${moved ? home : profileRef}. ${rollbackError.message}`, { cause: error });
+      }
+      throw error;
+    }
+  }
+
+  async updateSettings(input) {
+    // Validate the whole document before starting any filesystem operation.
+    this.store.validateSettings(input);
+    const previous = this.store.getSettings();
+    if (previous.claudeManaged === true && input.claudeManaged === false) {
+      throw Object.assign(serviceError(CLAUDE_UNMANAGE_UNAVAILABLE_REASON, 409), { code: 'claude-unmanage-unavailable' });
+    }
+    const changes = ['claude', 'codex'].filter((provider) => Object.hasOwn(input, `${provider}Managed`)
+      && input[`${provider}Managed`] !== previous[`${provider}Managed`]);
+    const differs = (key) => JSON.stringify(input[key]) !== JSON.stringify(previous[key]);
+    if (changes.length && Object.keys(input).some((key) => !key.endsWith('Managed') && differs(key))) {
+      throw Object.assign(new Error('Change account switching separately from other settings.'), { statusCode: 400 });
+    }
+    if (changes.length > 1) throw Object.assign(new Error('Change account switching for one provider at a time.'), { statusCode: 400 });
+    for (const provider of changes) {
+      const value = input[`${provider}Managed`];
+      if (provider === 'claude' && previous.sharedUserScopeEnabled) {
+        throw Object.assign(new Error('Turn off shared Claude settings before changing account switching.'), { statusCode: 409 });
+      }
+      if (value === null) throw Object.assign(new Error('Choose whether ModelDeck manages account switching.'), { statusCode: 400 });
+      this.assertProviderIdle(provider);
+      this.providerManagementOperations.add(provider);
+      this.providerTakeovers.add(provider);
+      try {
+        if (value === true) await this.takeOverProvider(provider);
+        else if (this.isProviderManaged(provider)) await this.releaseProviderHome(provider);
+      } finally {
+        this.providerManagementOperations.delete(provider);
+        this.providerTakeovers.delete(provider);
+      }
+    }
+    return this.store.saveSettings(input);
+  }
+
+  async createClaudeAccount(input = {}) {
+    return this.createProviderAccount('claude', input);
+  }
+
+  async createCodexAccount(input = {}) {
+    return this.createProviderAccount('codex', input);
+  }
+
+  async createProviderAccount(provider, input) {
+    if (!input.label?.trim()) throw new Error('account label is required');
+    this.assertNoProviderManagement(provider);
+    if (this.accountProfileCreations.has(provider)) throw serviceError('Another account is being added. Try again in a moment.', 409);
+    if (!this.isProviderManaged(provider) && input.manageProvider === true) this.assertProviderIdle(provider);
+    if (this.providerManagementOperations.has(provider)) this.assertProviderIdle(provider);
+    this.providerManagementOperations.add(provider);
+    try {
+      if (!this.isProviderManaged(provider)) {
+        const accounts = this.store.listAccounts().filter((account) => account.provider === provider);
+        if (accounts.length) {
+          if (input.manageProvider !== true) {
+            throw Object.assign(new Error(`Switching between accounts needs ModelDeck to manage ~/.${provider}.`), { code: 'manage-required', statusCode: 409 });
+          }
+          this.providerTakeovers.add(provider);
+          return await this.takeOverProvider(provider, () => this.createManagedProviderAccount(provider, input));
+        }
+        await this.requireProviderCli(provider);
+        const profileRef = this.providerProfileRef({ provider, profileRef: this[`${provider}ActiveLink`] });
+        return this.store.saveAccount({ provider, label: input.label, identity: input.identity, purpose: input.purpose, color: input.color, profileRef, isDefault: true });
+      }
+      return await this.createManagedProviderAccount(provider, input);
+    } finally {
+      this.providerManagementOperations.delete(provider);
+      this.providerTakeovers.delete(provider);
+    }
+  }
+
+  createManagedProviderAccount(provider, input) {
+    return provider === 'claude' ? this.createManagedClaudeAccount(input) : this.createManagedCodexAccount(input);
+  }
+
+  profileIsRegistered(profileRef) {
+    let target;
+    try { target = fs.statSync(profileRef); } catch {}
+    return this.store.listAccounts().some((account) => {
+      if (!account.profileRef) return false;
+      if (path.resolve(account.profileRef) === profileRef) return true;
+      if (!target) return false;
+      try {
+        const registered = fs.statSync(account.profileRef);
+        return registered.dev === target.dev && registered.ino === target.ino;
+      } catch { return false; }
+    });
+  }
+
+  // Inspect only the derived base name, without opening any user files.
+  // An explicit choice is required before an orphan is reused or bypassed.
+  async accountProfileForCreation(provider, label, existingProfile) {
+    if (existingProfile !== undefined && !['adopt', 'fresh'].includes(existingProfile)) {
+      throw serviceError('existingProfile must be adopt or fresh', 400);
+    }
+    const profilesDir = provider === 'claude' ? this.claudeProfilesDir : this.codexProfilesDir;
+    const root = await fs.promises.realpath(profilesDir).catch((error) => {
+      if (error.code === 'ENOENT') return path.resolve(profilesDir);
+      throw error;
+    });
+    const name = safeProfileName(label);
+    const existingPath = path.join(root, name);
+    const stat = await fs.promises.lstat(existingPath).catch((error) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    const registered = this.profileIsRegistered(existingPath);
+    if (existingProfile === 'adopt') {
+      if (registered) throw serviceError('This profile is already used by another account.', 409);
+      if (!stat?.isDirectory()) throw serviceError('The existing profile must be a real directory.', 400);
+      if (process.getuid && stat.uid !== process.getuid()) {
+        throw serviceError('The existing profile must be owned by the current user.', 400);
+      }
+      const entries = await fs.promises.readdir(existingPath, { withFileTypes: true });
+      if (entries.some((entry) => entry.isSymbolicLink())) {
+        throw serviceError('The existing profile contains a symbolic link. Choose Start fresh instead.', 400);
+      }
+      await fs.promises.chmod(existingPath, 0o700);
+      return { profileRef: existingPath, adopted: true };
+    }
+    if (stat && !registered && existingProfile !== 'fresh') {
+      // Best-effort summary for the prompt: a directory the daemon cannot read
+      // is skipped rather than failing the whole choice, and the walk stops at
+      // a bound so a huge projects tree cannot stall the add (CodeRabbit #649).
+      let transcripts = 0;
+      let visited = 0;
+      const countTranscripts = async (directory) => {
+        if (visited >= 2000) return;
+        visited += 1;
+        const directoryStat = await fs.promises.lstat(directory).catch(() => null);
+        if (!directoryStat?.isDirectory()) return;
+        const entries = await fs.promises.readdir(directory, { withFileTypes: true }).catch(() => []);
+        for (const entry of entries) {
+          if (entry.isDirectory()) await countTranscripts(path.join(directory, entry.name));
+          else if (entry.isFile() && entry.name.endsWith('.jsonl')) transcripts += 1;
+        }
+      };
+      if (provider === 'claude' && stat.isDirectory()) await countTranscripts(path.join(existingPath, 'projects'));
+      const error = serviceError(`A profile named ${name} already exists. Adopt it or start fresh.`, 409);
+      error.code = 'profile-exists';
+      error.profile = { path: existingPath, name, transcripts, lastModified: stat.mtime.toISOString() };
+      if (provider === 'codex') {
+        error.profile.hasCredential = stat.isDirectory() && await fs.promises.lstat(path.join(existingPath, 'auth.json'))
+          .then((authStat) => authStat.isFile(), (error) => { if (error.code === 'ENOENT') return false; throw error; });
+      }
+      throw error;
+    }
+    const create = provider === 'claude' ? this.createClaudeProfile : this.createCodexProfile;
+    const profileRef = await create({ profilesDir, profileName: label });
+    const profileNote = stat && existingProfile === 'fresh'
+      ? `Created a new profile at ${profileRef}. The old folder was left at ${existingPath}.`
+      : undefined;
+    return { profileRef, adopted: false, profileNote };
+  }
+
+  async createManagedClaudeAccount({ label, identity, purpose = '', color, isDefault = false, existingProfile } = {}) {
+    this.requireManaged('claude');
     if (!label?.trim()) throw new Error('account label is required');
     await this.requireProviderCli('claude');
-    const profileRef = await this.createClaudeProfile({ profilesDir: this.claudeProfilesDir, profileName: label });
+    if (this.accountProfileCreations.has('claude')) throw serviceError('Another account is being added. Try again in a moment.', 409);
+    this.accountProfileCreations.add('claude');
+    let profileRef, adopted, profileNote;
     let account;
     try {
+      ({ profileRef, adopted, profileNote } = await this.accountProfileForCreation('claude', label, existingProfile));
       try {
         await this.ensureClaudeProfileExplainer({ profileRef });
       } catch (error) {
         console.error(`[modeldeck] profile explainer install failed during Claude account creation: ${error?.message || error}`);
       }
+      // Recheck after filesystem awaits: two concurrent adopters cannot
+      // attach the same folder to different accounts.
+      if (adopted && this.profileIsRegistered(profileRef)) throw serviceError('This profile is already used by another account.', 409);
       account = this.store.saveAccount({ provider: 'claude', label, identity, purpose, color, profileRef });
       account = await this.refreshClaudeProfileMetadata(account);
       account = isDefault ? this.setDefaultAccount('claude', account.id) : account;
       await this.accountProfileSetChanged();
-      return account;
+      await this.reconcileCreatedProfileTranscripts(account);
+      return profileNote ? { ...account, profileNote } : account;
     } catch (error) {
       if (account) this.store.deleteAccount(account.id);
-      await fs.promises.rm(profileRef, { recursive: true, force: true }).catch(() => {});
+      if (profileRef && !adopted) await fs.promises.rm(profileRef, { recursive: true, force: true }).catch(() => {});
       throw error;
+    } finally {
+      this.accountProfileCreations.delete('claude');
     }
   }
 
   // Issue #8, step 1 mirror of createClaudeAccount: the app supplies
   // provider + label + purpose + color and ModelDeck creates the isolated
   // owner-only CODEX_HOME. Login stays with the provider (step 2).
-  async createCodexAccount({ label, identity, purpose = '', color, isDefault = false } = {}) {
+  async createManagedCodexAccount({ label, identity, purpose = '', color, isDefault = false, existingProfile } = {}) {
+    this.requireManaged('codex');
     if (!label?.trim()) throw new Error('account label is required');
     await this.requireProviderCli('codex');
-    const profileRef = await this.createCodexProfile({ profilesDir: this.codexProfilesDir, profileName: label });
+    if (this.accountProfileCreations.has('codex')) throw serviceError('Another account is being added. Try again in a moment.', 409);
+    this.accountProfileCreations.add('codex');
+    let profileRef, adopted, profileNote;
     let account;
     try {
+      ({ profileRef, adopted, profileNote } = await this.accountProfileForCreation('codex', label, existingProfile));
+      if (adopted && this.profileIsRegistered(profileRef)) throw serviceError('This profile is already used by another account.', 409);
       account = this.store.saveAccount({ provider: 'codex', label, identity, purpose, color, profileRef });
-      return isDefault ? this.setDefaultAccount('codex', account.id) : account;
+      account = isDefault ? this.setDefaultAccount('codex', account.id) : account;
+      await this.reconcileCreatedProfileTranscripts(account);
+      return profileNote ? { ...account, profileNote } : account;
     } catch (error) {
       if (account) this.store.deleteAccount(account.id);
-      await fs.promises.rmdir(profileRef).catch(() => {});
+      if (profileRef && !adopted) await fs.promises.rmdir(profileRef).catch(() => {});
       throw error;
+    } finally {
+      this.accountProfileCreations.delete('codex');
     }
   }
 
@@ -2970,7 +4212,7 @@ export class ModelDeckService {
   // equally dangerous in reverse: it would let an API client declare an
   // arbitrary helper "ours" and have ModelDeck overwrite or delete it. The
   // stored value therefore always wins over whatever the input carries.
-  static DAEMON_OWNED_METADATA = ['claudePlan', 'claudeAccountUuid', 'identitySource', 'claudeRenewal', 'codexPlan', 'migratedFromClaudeSwap', 'clientKeyHelper'];
+  static DAEMON_OWNED_METADATA = ['claudePlan', 'claudeAccountUuid', 'identitySource', 'claudeRenewal', 'codexPlan', 'migratedFromClaudeSwap', 'clientKeyHelper', 'claudeHomeNeedsVerification', 'sharedTranscriptLinks'];
 
   /// Must be applied at the PERSISTENCE POINT, not on entry to an async
   /// caller. It reads the stored row and returns the merged input
@@ -3009,6 +4251,11 @@ export class ModelDeckService {
   }
 
   preserveDaemonMetadata(input) {
+    if (input?.metadata && Object.hasOwn(input.metadata, 'sharedTranscriptLinks')) {
+      const metadata = { ...input.metadata };
+      delete metadata.sharedTranscriptLinks;
+      input = { ...input, metadata };
+    }
     if (!input?.id || input.metadata == null) return input;
     const existing = this.store.getAccount(input.id);
     if (!existing?.metadata) return input;
@@ -3126,6 +4373,19 @@ export class ModelDeckService {
   }
 
   async saveAccount(input) {
+    if (['claude', 'codex'].includes(input.provider)) {
+      const existing = input.id ? this.store.getAccount(input.id) : null;
+      if (!this.isProviderManaged(input.provider)) {
+        if (!existing) {
+          if (input.profileRef && path.resolve(input.profileRef) !== path.resolve(this[`${input.provider}ActiveLink`])) this.requireManaged(input.provider);
+          return this.createProviderAccount(input.provider, this.preserveDaemonMetadata(input));
+        }
+        this.assertNoProviderManagement(input.provider);
+        this.providerProfileRef({ ...existing, ...input });
+        return this.store.saveAccount(this.preserveDaemonMetadata({ ...existing, ...input, profileRef: existing.profileRef }));
+      }
+      this.assertNoProviderManagement(input.provider);
+    }
     // Every `store.saveAccount` below re-reads the daemon-owned keys
     // IMMEDIATELY before writing, so nothing that lands during the awaits in
     // between can be clobbered by a stale snapshot. The create paths get the
@@ -3137,6 +4397,7 @@ export class ModelDeckService {
       const profileRef = await validateCodexProfileHome({ profileRef: input.profileRef, profilesDir: this.codexProfilesDir });
       const account = this.store.saveAccount(this.preserveDaemonMetadata({ ...input, profileRef }));
       if (input.isDefault) this.invalidateToolProbe();
+      await this.reconcileCreatedProfileTranscripts(account);
       return account;
     }
     if (input.provider === 'grok') {
@@ -3164,6 +4425,7 @@ export class ModelDeckService {
     account = await this.refreshClaudeProfileMetadata(account);
     if (input.isDefault) this.invalidateToolProbe();
     await this.accountProfileSetChanged();
+    await this.reconcileCreatedProfileTranscripts(account);
     return account;
   }
 
@@ -3200,12 +4462,14 @@ export class ModelDeckService {
   // for the app to run in the user's own terminal. ModelDeck never performs
   // the login itself and never sees credentials. Known pitfall
   // (docs/HANDOFF.md): this must never construct a `logout` invocation.
-  async loginSpec(accountId) {
+  // `headless` (#808): Codex signs in with a device code instead of a
+  // browser callback on this machine, for a box reached over SSH.
+  async loginSpec(accountId, { headless = false } = {}) {
     const account = this.store.getAccount(accountId);
     if (!account) throw new Error('account not found');
     if (!account.enabled) throw new Error('account is disabled');
     if (account.provider === 'claude') {
-      const profileRef = managedClaudeProfile(account.profileRef, this.claudeProfilesDir);
+      const profileRef = this.providerProfileRef(account);
       // Issue #300: Terminal inherits the user's PATH, which may resolve a
       // different bare `claude` than the daemon probed. Resolve through the
       // daemon's PATH first, dereference the result, then use that exact file
@@ -3213,7 +4477,7 @@ export class ModelDeckService {
       const claudeExecutable = await this.realpath(
         await this.toolExecutablePath(this.claudePath),
       );
-      const flow = await this.claudeLoginFlow(claudeExecutable);
+      const flow = this.isProviderManaged('claude') ? await this.claudeLoginFlow(claudeExecutable) : 'config-dir';
       // Issue #596 detector, half 1: snapshot the default home's identity at
       // serve time so a signed-out verify can tell "a login landed in the
       // default home during this attempt" apart from long-standing unmanaged
@@ -3225,7 +4489,7 @@ export class ModelDeckService {
       // The PROMISE is stored, not the value: check-and-set stays atomic
       // (no await between them), so concurrent serves cannot both capture
       // and a later capture can never replace the first.
-      if (!this.claudeStrayLoginBaseline.has(account.id)) {
+      if (this.isProviderManaged('claude') && !this.claudeStrayLoginBaseline.has(account.id)) {
         this.claudeStrayLoginBaseline.set(account.id, this.claudeDefaultHomeIdentitySnapshot());
       }
       if (flow === 'activation') {
@@ -3273,14 +4537,14 @@ export class ModelDeckService {
         preview: `${CLAUDE_MANAGED_KEY_UNSET_FRAGMENT}; CLAUDE_CONFIG_DIR=${shellQuote(profileRef)} CLAUDE_SECURESTORAGE_CONFIG_DIR=${shellQuote(profileRef)} ${shellQuote(claudeExecutable)} auth login`,
       };
     }
-    const profileRef = managedCodexProfile(account.profileRef, this.codexProfilesDir);
+    const profileRef = this.providerProfileRef(account);
     return {
       provider: 'codex',
       account,
       command: this.codexPath,
-      args: ['login'],
+      args: headless ? ['login', '--device-auth'] : ['login'],
       env: { CODEX_HOME: profileRef },
-      preview: `CODEX_HOME=${shellQuote(profileRef)} ${shellQuote(this.codexPath)} login`,
+      preview: `CODEX_HOME=${shellQuote(profileRef)} ${shellQuote(this.codexPath)} login${headless ? ' --device-auth' : ''}`,
     };
   }
 
@@ -3343,11 +4607,19 @@ export class ModelDeckService {
   async verifyAccount(accountId) {
     const account = this.store.getAccount(accountId);
     if (!account) throw new Error('account not found');
+    // #847 review: verifying reads the stored sign-in too.
+    this.assertProviderUsageReadsAllowed();
+    this.assertNoProviderManagement(account.provider);
     const result = account.provider === 'claude'
-      ? await this.readClaudeAuth({ claudePath: this.claudePath, claudeConfigDir: account.profileRef, profilesDir: this.claudeProfilesDir })
-      : await this.readCodexAuth({ binary: this.codexPath, codexHome: account.profileRef, profilesDir: this.codexProfilesDir });
+      // Public issue #2, second sighting: the login step resolved the CLI
+      // through the install-dir fallback, but this read-back spawned the
+      // bare name under the daemon's static PATH — so a native-installer
+      // claude in ~/.local/bin signed in fine and then "wasn't installed"
+      // at verify. Both steps must resolve the executable the same way.
+      ? await this.readClaudeAuth({ claudePath: await this.spawnableToolPath(this.claudePath), claudeConfigDir: account.profileRef, ...this.providerReadOptions(account) })
+      : await this.readCodexAuth({ binary: await this.spawnableToolPath(this.codexPath), codexHome: account.profileRef, ...this.providerReadOptions(account) });
     let verifyHint;
-    if (account.provider === 'claude' && !result.authenticated) {
+    if (account.provider === 'claude' && !result.authenticated && this.isProviderManaged('claude')) {
       // Issue #596: an unpinned shell writes the login identity to the
       // DEFAULT ~/.claude.json — a sibling of the active-profile symlink,
       // which the flip cannot steer. When the profile reads signed-out but
@@ -3372,6 +4644,13 @@ export class ModelDeckService {
         }
       }
     }
+    this.assertNoProviderManagement(account.provider);
+    const latest = this.store.getAccount(account.id);
+    if (!latest || latest.profileRef !== account.profileRef) {
+      throw Object.assign(new Error('The account folder changed during verification. Please verify again.'), {
+        code: 'management-in-progress', statusCode: 409,
+      });
+    }
     // Issue #99 fix direction 2 (the #65 blind spot's enforcement teeth):
     // compare the read-back identity against the intended account BEFORE
     // persisting anything. On mismatch, refuse: persisting would launder the
@@ -3393,19 +4672,29 @@ export class ModelDeckService {
         };
       }
     }
+    const confirmsMovedHome = latest.metadata?.claudeHomeNeedsVerification && result.authenticated;
+    if (confirmsMovedHome && !result.identity?.trim()) {
+      return { account: latest, authenticated: false, verifyHint: 'Claude did not identify this sign-in after the folder moved. Sign in to this subscription, then verify again.' };
+    }
     // Issue #596: a clean authenticated verify ends the login attempt this
     // account's baseline was tracking.
     if (account.provider === 'claude' && result.authenticated) {
       this.claudeStrayLoginBaseline.delete(account.id);
     }
-    let saved = account;
+    let saved = latest;
     // Issue #26: persist the plan facts the status read surfaced alongside
     // the identity — same call, no extra provider work.
     const claudePlan = account.provider === 'claude' && result.plan
-      && (result.plan.subscriptionType || result.plan.rateLimitTier)
+      && (result.plan.subscriptionType || result.plan.rateLimitTier || result.plan.displayName)
       ? {
           subscriptionType: result.plan.subscriptionType || account.metadata?.claudePlan?.subscriptionType || null,
           rateLimitTier: result.plan.rateLimitTier || account.metadata?.claudePlan?.rateLimitTier || null,
+          // Issue #825: a tier read from the profile file means the file was
+          // read, so a missing name there is a real absence and clears the
+          // stored one; with no tier either, keep what was saved.
+          ...((result.plan.displayName || (!result.plan.rateLimitTier && account.metadata?.claudePlan?.displayName))
+            ? { displayName: result.plan.displayName || account.metadata.claudePlan.displayName }
+            : {}),
         }
       : null;
     const codexPlan = account.provider === 'codex' ? codexPlanMetadata(result.plan?.planType) : null;
@@ -3415,12 +4704,24 @@ export class ModelDeckService {
       || (account.provider === 'codex'
         && JSON.stringify(codexPlan) !== JSON.stringify(account.metadata?.codexPlan || null))
     );
-    if (identityChanged || planChanged) {
+    const resetRenewalFailures = account.provider === 'claude'
+      && result.authenticated
+      && Number.isInteger(latest.metadata?.claudeRenewal?.consecutiveFailures)
+      && latest.metadata.claudeRenewal.consecutiveFailures > 0;
+    if (identityChanged || planChanged || confirmsMovedHome || resetRenewalFailures) {
       const metadata = { ...account.metadata };
+      if (confirmsMovedHome) delete metadata.claudeHomeNeedsVerification;
       if (claudePlan) metadata.claudePlan = claudePlan;
       if (account.provider === 'codex') {
         if (codexPlan) metadata.codexPlan = codexPlan;
         else delete metadata.codexPlan;
+      }
+      if (resetRenewalFailures && metadata.claudeRenewal) {
+        // CodeRabbit on PR #731: `metadata` is the pre-probe snapshot and
+        // `claudeRenewal` is about to be marked authored, so a renewal that
+        // landed during the probe await would be overwritten by stale data.
+        // Reset the counter on the CURRENT stored object instead.
+        metadata.claudeRenewal = { ...latest.metadata.claudeRenewal, consecutiveFailures: 0 };
       }
       // The provider auth probe above spawns the provider CLI and can run for
       // seconds; `account` is the pre-probe snapshot. Rebase the daemon-owned
@@ -3431,17 +4732,14 @@ export class ModelDeckService {
       // keys (security re-review of PR #532).
       const authored = account.provider === 'codex' ? ['codexPlan'] : [];
       if (claudePlan) authored.push('claudePlan');
+      if (confirmsMovedHome) authored.push('claudeHomeNeedsVerification');
+      if (resetRenewalFailures) authored.push('claudeRenewal');
       saved = this.store.saveAccount({
-        id: account.id,
-        provider: account.provider,
-        label: account.label,
-        profileRef: account.profileRef,
+        ...latest,
         identity: identityChanged ? result.identity : account.identity,
-        color: account.color,
-        enabled: account.enabled,
         metadata: this.mergeDaemonMetadataAtPersist(
           account.id,
-          planChanged ? metadata : account.metadata,
+          planChanged || confirmsMovedHome || resetRenewalFailures ? metadata : account.metadata,
           authored,
         ),
       });
@@ -3468,11 +4766,14 @@ export class ModelDeckService {
       await this.refreshCodexPlanTier(account).catch(() => {});
       await this.refreshCodexAccountIdentifier(account).catch(() => {});
       try {
-        const snapshots = await this.fetchCodex({ binary: this.codexPath, codexHome: account.profileRef });
+        // Public issue #13: resolved like sign-in, or a Codex outside the
+        // daemon's PATH signs in fine and then never gets a reading.
+        this.assertProviderUsageReadsAllowed();
+        const snapshots = await this.fetchCodex({ binary: await this.spawnableToolPath(this.codexPath), codexHome: account.profileRef, ...this.providerReadOptions(account) });
         for (const snapshot of snapshots) this.store.recordUsage(account.id, snapshot);
         return { accountId: account.id, ok: true, snapshotCount: snapshots.length };
       } catch (error) {
-        return { accountId: account.id, ok: false, error: error.message };
+        return { accountId: account.id, ok: false, error: error.message, ...readsOffMark(error) };
       }
     }));
     // Issue #108 — mirror of the Claude fingerprint block in refreshClaude:
@@ -3512,7 +4813,7 @@ export class ModelDeckService {
         for (const snapshot of snapshots) this.store.recordUsage(account.id, snapshot);
         return { accountId: account.id, ok: true, snapshotCount: snapshots.length };
       } catch (error) {
-        return { accountId: account.id, ok: false, error: error.message };
+        return { accountId: account.id, ok: false, error: error.message, ...readsOffMark(error) };
       }
     }));
     this.recordAccountRefreshResults(results);
@@ -3534,25 +4835,26 @@ export class ModelDeckService {
   // pass. This does not alter refresh scheduling or the usage probe request.
   async refreshCodexPlanTier(account) {
     const plan = await this.readCodexPlan({ codexHome: account.profileRef });
+    const latest = this.store.getAccount(account.id);
+    if (!latest || latest.profileRef !== account.profileRef) return;
     const next = codexPlanMetadata(plan?.planType);
-    const current = account.metadata?.codexPlan || null;
+    const current = latest.metadata?.codexPlan || null;
     if (JSON.stringify(next) === JSON.stringify(current)) return;
-    const metadata = { ...account.metadata };
+    const metadata = { ...latest.metadata };
     if (next) metadata.codexPlan = next;
     else delete metadata.codexPlan;
+    // Rebase daemon-owned keys at the persistence point so a concurrent
+    // transcript reconcile cannot be erased by this stale snapshot.
+    const rebased = this.mergeDaemonMetadataAtPersist(account.id, metadata, ['codexPlan']);
     this.store.saveAccount({
-      id: account.id,
-      provider: account.provider,
-      label: account.label,
-      profileRef: account.profileRef,
-      identity: account.identity,
-      color: account.color,
-      enabled: account.enabled,
-      metadata,
+      ...latest,
+      metadata: rebased,
     });
   }
 
   async refreshAll() {
+    if (this.codexProfilesMigrationPromise) await this.codexProfilesMigrationPromise;
+    if (this.codexProfilesMigrationBlocked) throw serviceError(this.codexProfilesMigrationWarning, 503);
     // Demo fixture mode: the seeded snapshots ARE the data — a provider
     // refresh could only fail (placeholder accounts hold no credentials)
     // and would wrongly degrade auth chips. Report a truthful no-op.
@@ -3566,16 +4868,25 @@ export class ModelDeckService {
       // watcher above is the fast path (about a second); this is the backstop
       // for platforms without recursive fs.watch and for a watcher that died.
       await this.ingestClaudeStatuslineSessionModels().catch(() => {});
+      // #847: no provider usage call with a stored sign-in, scheduled or asked.
+      // Status line captures are local files, so they are still picked up.
+      if (!this.providerUsageReadsAllowed()) {
+        await this.ingestClaudeStatuslineCaptures().catch(() => {});
+        return { ...result, usageReadsOff: true };
+      }
       try {
         result.claude = { ok: true, profiles: await this.refreshClaude() };
         if (result.claude.profiles.some((item) => !item.ok)) result.claude.ok = false;
       }
       catch (error) { result.claude = { ok: false, error: error.message }; }
+      // Recheck at each provider boundary: the setting may turn off mid-cycle (#847 review).
+      if (!this.providerUsageReadsAllowed()) return { ...result, usageReadsOff: true };
       result.codex = { ok: true, profiles: await this.refreshCodex() };
       if (result.codex.profiles.some((item) => !item.ok)) result.codex.ok = false;
       // Decision 0035: additive and last. A Grok failure can never change what
       // the other two report, and an install with no Grok accounts leaves the
       // key null — exactly what an older app already ignores.
+      if (!this.providerUsageReadsAllowed()) return { ...result, usageReadsOff: true };
       try {
         const profiles = await this.refreshGrok();
         if (profiles.length) {
@@ -3642,17 +4953,59 @@ export class ModelDeckService {
     });
   }
 
+  claudeRenewalFailure(attempt, error = null) {
+    // Issue #724: the CLI's own output is evidence for the cause, never API
+    // state or logs; only the first safe line can leave this method.
+    const output = `${error?.stderr ?? ''}\n${error?.stdout ?? ''}\n${error?.message ?? ''}`;
+    if (CLAUDE_RENEWAL_STRONG_AUTH_PATTERN.test(output)) {
+      return { cause: 'auth', detail: 'Anthropic rejected the stored sign-in; sign in again.' };
+    }
+    if (CLAUDE_RENEWAL_NETWORK_PATTERN.test(output)) {
+      let detail = 'Could not reach Anthropic';
+      if (/ENOTFOUND|EAI_AGAIN/i.test(output)) detail += ' (DNS lookup failed)';
+      else if (/ECONNREFUSED/i.test(output)) detail += ' (connection refused)';
+      else if (/ETIMEDOUT/i.test(output)) detail += ' (timed out)';
+      return { cause: 'network', detail };
+    }
+    if (CLAUDE_RENEWAL_AUTH_PATTERN.test(output)) {
+      return { cause: 'auth', detail: 'Anthropic rejected the stored sign-in; sign in again.' };
+    }
+    const source = [error?.stderr, error?.stdout, error?.message]
+      .find((value) => typeof value === 'string' && value.trim()) || attempt.detail;
+    const detail = redactClaudeRenewalDetail(source);
+    return { cause: 'other', detail: detail || 'Claude ran but the stored sign-in is still expired' };
+  }
+
   recordClaudeRenewalAttempt(accountId, attempt) {
     const account = this.store.getAccount(accountId);
     if (!account) return attempt;
+    const normalized = attempt.outcome === 'failed'
+      ? {
+        ...attempt,
+        cause: attempt.cause || 'other',
+        detail: redactClaudeRenewalDetail(attempt.detail),
+      }
+      : attempt;
     const timestamp = Date.parse(attempt.at);
     const attempts = this.renewalAttemptHistory(account, Number.isFinite(timestamp) ? timestamp : this.now());
-    if (CLAUDE_RENEWAL_BUDGET_OUTCOMES.has(attempt.outcome)) attempts.push(attempt.at);
+    const budgeted = CLAUDE_RENEWAL_BUDGET_OUTCOMES.has(normalized.outcome) && normalized.cause !== 'network';
+    if (budgeted) attempts.push(normalized.at);
+    const previousFailures = Number.isInteger(account.metadata?.claudeRenewal?.consecutiveFailures)
+      ? account.metadata.claudeRenewal.consecutiveFailures
+      : 0;
     const claudeRenewal = {
       ...account.metadata?.claudeRenewal,
       attempts,
-      lastAttempt: attempt,
+      lastAttempt: normalized,
+      lastAttemptAt: normalized.at,
     };
+    if (normalized.outcome === 'failed' && normalized.cause === 'network') {
+      claudeRenewal.lastNetworkFailureAt = normalized.at;
+    } else if (budgeted) {
+      delete claudeRenewal.lastNetworkFailureAt;
+    }
+    if (normalized.outcome === 'failed') claudeRenewal.consecutiveFailures = previousFailures + 1;
+    else if (normalized.outcome === 'renewed') claudeRenewal.consecutiveFailures = 0;
     // Leftovers from the removed pre-expiry renewal path (#564): prune them
     // from stored metadata as attempts land so old rows converge clean.
     delete claudeRenewal.lastPreExpiryAttemptAt;
@@ -3672,14 +5025,28 @@ export class ModelDeckService {
       enabled: account.enabled,
       metadata,
     });
-    return attempt;
+    if (normalized.outcome === 'failed') {
+      console.error(`[modeldeck] Claude renewal failed account=${account.label || '-'} path=${normalized.path || '-'} mechanism=${normalized.mechanism || '-'} cause=${normalized.cause} detail=${normalized.detail || '-'}`);
+    }
+    return normalized;
+  }
+
+  // CodeRabbit on PR #731: the backoff must not read `lastAttempt`, because
+  // the `rate-limited` refusal itself becomes `lastAttempt` and the second
+  // click would sail through. `lastNetworkFailureAt` is written only by a
+  // real network failure and cleared by any budgeted or renewed attempt.
+  networkRenewalBackoffActive(account) {
+    const lastAt = Date.parse(account?.metadata?.claudeRenewal?.lastNetworkFailureAt ?? '');
+    return Number.isFinite(lastAt) && this.now() - lastAt < CLAUDE_RENEWAL_BACKOFF_MS;
   }
 
   renewalAttemptAllowed(account) {
     const timestamp = this.now();
     const history = this.renewalAttemptHistory(account, timestamp);
     if (history.length >= CLAUDE_RENEWAL_DAILY_LIMIT) return false;
-    const lastAt = history.reduce((latest, at) => Math.max(latest, Date.parse(at)), Number.NEGATIVE_INFINITY);
+    const newestBudgetAt = history.reduce((latest, at) => Math.max(latest, Date.parse(at)), Number.NEGATIVE_INFINITY);
+    const lastNetworkAt = Date.parse(account?.metadata?.claudeRenewal?.lastNetworkFailureAt ?? '');
+    const lastAt = Math.max(newestBudgetAt, Number.isFinite(lastNetworkAt) ? lastNetworkAt : Number.NEGATIVE_INFINITY);
     return timestamp - lastAt >= CLAUDE_RENEWAL_BACKOFF_MS;
   }
 
@@ -3710,6 +5077,7 @@ export class ModelDeckService {
   // write-then-rename would), the next renewal restores the link, so the
   // profile's own file can go one run stale but can never be clobbered.
   async claudeRenewalConfigDir(profileRef) {
+    if (!this.isProviderManaged('claude')) return this.providerProfileRef({ provider: 'claude', profileRef });
     try {
       const suffix = crypto.createHash('sha256').update(String(profileRef).normalize('NFC'))
         .digest('hex').slice(0, 12);
@@ -3791,7 +5159,14 @@ export class ModelDeckService {
       const override = await this.claudeAuthOverrideState(profileRef);
       if (override.proxyRouted) args = [...args, '--settings', CLAUDE_RENEWAL_SETTINGS_OVERRIDE];
     }
-    return this.exec(this.claudePath, args, {
+    // Public issue #2: renewal spawns the CLI from the daemon too. Like
+    // installedToolVersion, the bare name goes first and the install-dir
+    // fallback answers only an ENOENT — so a PATH-visible CLI spawns
+    // exactly once, and a native-installer one in ~/.local/bin still runs.
+    // #847 review: the setting is checked at the spawn itself, after every
+    // setup await, for the first binary and for the fallback alike.
+    const spawn = (binary) => { this.assertProviderUsageReadsAllowed(); return run(binary); };
+    const run = (binary) => this.exec(binary, args, {
       // cwd stays the shared scratch ROOT, unchanged from before #263. Only
       // the env moves. Pointing cwd at the per-account config dir would have
       // made it a project path for the CLI (a second settings search location)
@@ -3802,6 +5177,14 @@ export class ModelDeckService {
       timeout: CLAUDE_RENEWAL_TIMEOUT_MS,
       maxBuffer: 1_000_000,
     });
+    try {
+      return await spawn(this.claudePath);
+    } catch (error) {
+      if (error?.code !== 'ENOENT' || path.isAbsolute(this.claudePath)) throw error;
+      const fallback = await this.toolPathFallback(this.claudePath);
+      if (!fallback) throw error;
+      return spawn(fallback);
+    }
   }
 
   // Issue #280: the renewal identity rung and the on-demand verifier must be
@@ -3809,11 +5192,15 @@ export class ModelDeckService {
   // makes the verifier's no-inference contract structural: unlike
   // finishClaudeRenewal, this helper has no path to the `-p` rung.
   async readScopedClaudeAuthStatus(profileRef) {
+    this.assertProviderUsageReadsAllowed();
     let invocation;
     let failed = false;
     try {
       invocation = await this.runClaudeRenewalCli(['auth', 'status', '--json'], profileRef);
     } catch (error) {
+      // #847 review: a disabled read is a refusal for the caller, not a
+      // failed status read (which would surface as "unavailable" or "busy").
+      if (error?.code === PROVIDER_USAGE_READS_OFF) throw error;
       invocation = error;
       failed = true;
     }
@@ -3867,7 +5254,7 @@ export class ModelDeckService {
     try {
       const snapshots = await this.fetchClaude({
         claudeConfigDir: account.profileRef,
-        profilesDir: this.claudeProfilesDir,
+        ...this.providerReadOptions(account),
       });
       const latestAccount = this.store.getAccount(account.id);
       if (!latestAccount
@@ -3886,6 +5273,8 @@ export class ModelDeckService {
       this.recordAccountRefreshResults([{ accountId: account.id, ok: true, snapshotCount: snapshots.length }]);
       return { ok: true, expired: false };
     } catch (error) {
+      // #847 review: a disabled read is a refusal, not a failed renewal.
+      if (error?.code === PROVIDER_USAGE_READS_OFF) throw error;
       return {
         ok: false,
         expired: SIGN_IN_REQUIRED_ERROR_PATTERN.test(error.message)
@@ -3907,6 +5296,7 @@ export class ModelDeckService {
   }
 
   async restoreClaudeActivation(previous) {
+    this.requireManaged('claude');
     if (previous.state === 'linked') {
       await this.activateClaude({
         profileRef: previous.profileRef,
@@ -3931,6 +5321,7 @@ export class ModelDeckService {
       at,
       outcome: 'failed',
       mechanism: 'auth-status',
+      cause: 'other',
       detail: 'Claude did not refresh this account’s expired stored sign-in.',
       path: renewalPath,
     };
@@ -3947,14 +5338,17 @@ export class ModelDeckService {
     if (!verified.expired) return result;
 
     result.mechanism = 'invoke';
+    let invocationError = null;
     try {
       await this.runClaudeRenewalCli(['-p', 'ok', '--model', CLAUDE_RENEWAL_MODEL], account.profileRef);
     } catch (error) {
+      invocationError = error;
       if (this.claudeModelRejected(error)) {
         try {
           await this.runClaudeRenewalCli(['-p', 'ok'], account.profileRef);
-        } catch {
-          // Verification, not CLI exit status, decides the outcome.
+          invocationError = null;
+        } catch (retryError) {
+          invocationError = retryError;
         }
       }
     }
@@ -3967,17 +5361,25 @@ export class ModelDeckService {
         detail: 'Claude refreshed this account’s stored sign-in with the minimal renewal request.',
         path: renewalPath,
       };
+    } else if (invocationError) {
+      Object.assign(result, this.claudeRenewalFailure(result, invocationError));
+    } else {
+      result.cause = 'other';
+      result.detail = 'Claude ran but the stored sign-in is still expired';
     }
     return result;
   }
 
   async performClaudeFlipRenewal(account, at) {
+    this.requireManaged('claude');
     let previous;
     let activated = false;
+    let readsOff = null;
     let result = {
       at,
       outcome: 'failed',
       mechanism: null,
+      cause: 'other',
       detail: 'Claude did not refresh this account’s expired stored sign-in.',
       path: 'flip',
     };
@@ -4010,6 +5412,7 @@ export class ModelDeckService {
       }
       result = await this.finishClaudeRenewal(account, at, 'flip');
     } catch (error) {
+      if (error?.code === PROVIDER_USAGE_READS_OFF) readsOff = error;
       if (error?.code === 'claude-renewal-restore-unsafe') {
         result.detail = 'ModelDeck could not safely verify the previously active Claude profile, so renewal was not attempted.';
       }
@@ -4024,6 +5427,7 @@ export class ModelDeckService {
             at,
             outcome: 'failed',
             mechanism: result.mechanism,
+            cause: 'other',
             detail: 'ModelDeck could not restore the previously active Claude profile after renewal.',
             path: 'flip',
             restoreFailed: true,
@@ -4031,10 +5435,15 @@ export class ModelDeckService {
         }
       }
     }
+    // #847 review: once the prior activation is back, a disabled read
+    // propagates unrecorded; it is no renewal attempt.
+    if (readsOff && !result.restoreFailed) throw readsOff;
     return result;
   }
 
   async performClaudeRenewal(accountId) {
+    // #847 review: queued work rechecks once it holds the lock.
+    this.assertProviderUsageReadsAllowed();
     const account = this.store.getAccount(accountId);
     if (account && account.provider !== 'claude') {
       throw new Error('Claude renewal provider mismatch: this account is not a Claude account.');
@@ -4063,7 +5472,7 @@ export class ModelDeckService {
       return decided('auth-overridden', null, 'This profile sets an Anthropic authentication override, so renewal was not attempted.');
     }
     if (!override.readable) {
-      return decided('failed', null, 'ModelDeck could not safely inspect this profile’s Claude settings, so renewal was not attempted.');
+      return decided('failed', null, 'ModelDeck could not safely inspect this profile’s Claude settings, so renewal was not attempted.', { cause: 'other' });
     }
 
     const authStatus = await this.readScopedClaudeAuthStatus(account.profileRef);
@@ -4073,7 +5482,7 @@ export class ModelDeckService {
       return decided('signin-required', null, 'This account requires an explicit Claude sign-in; automatic renewal was not attempted.');
     }
     if (latestAccount.provider !== 'claude' || latestAccount.profileRef !== account.profileRef) {
-      return decided('failed', null, 'This account changed while ModelDeck was checking its Claude identity, so renewal was not attempted.');
+      return decided('failed', null, 'This account changed while ModelDeck was checking its Claude identity, so renewal was not attempted.', { cause: 'other' });
     }
     if (claudeRenewalIdentityMatches(latestAccount, reportedIdentity)) {
       this.promoteSeededClaudeIdentity(account.id, account.profileRef, reportedIdentity);
@@ -4102,14 +5511,18 @@ export class ModelDeckService {
         return decided('busy', null, CLAUDE_RENEWAL_BUSY_DETAIL, { path: 'flip', identityDecline });
       }
     } catch {
-      return decided('failed', null, 'ModelDeck could not confirm that Claude was idle, so renewal was not attempted.', { path: 'flip', identityDecline });
+      return decided('failed', null, 'ModelDeck could not confirm that Claude was idle, so renewal was not attempted.', { path: 'flip', identityDecline, cause: 'other' });
     }
 
+    this.requireManaged('claude');
+    this.assertProviderUsageReadsAllowed();
     const result = await this.performClaudeFlipRenewal(latestAccount, at);
     return this.recordClaudeRenewalAttempt(accountId, { ...result, identityDecline });
   }
 
   async renewClaudeAccount(accountId) {
+    this.assertProviderUsageReadsAllowed();
+    if (this.providerManagementOperations.has('claude')) this.assertProviderIdle('claude');
     if (this.claudeRenewalPromise) throw new ClaudeRenewalConflictError();
     const account = this.store.getAccount(accountId);
     if (account?.provider === 'claude'
@@ -4119,6 +5532,19 @@ export class ModelDeckService {
         outcome: 'rate-limited',
         mechanism: null,
         detail: 'This account has reached the Claude renewal limit for the last 24 hours; try again later.',
+      });
+    }
+    // Review of #724 (PR #731): a network failure spends no budget, so the
+    // 30-minute backoff is the ONLY thing between a dead network and a tight
+    // retry loop against Anthropic. The scheduler honours it through
+    // renewalAttemptAllowed; a manual caller must too. Budgeted failures keep
+    // their pre-#724 behaviour (the daily limit alone gates a click).
+    if (account?.provider === 'claude' && this.networkRenewalBackoffActive(account)) {
+      return this.recordClaudeRenewalAttempt(account.id, {
+        at: new Date(this.now()).toISOString(),
+        outcome: 'rate-limited',
+        mechanism: null,
+        detail: 'The last renewal could not reach Anthropic less than 30 minutes ago; it can run again after that.',
       });
     }
     const promise = this.withClaudeActivationLock(() => this.performClaudeRenewal(accountId));
@@ -4142,6 +5568,7 @@ export class ModelDeckService {
   }
 
   async performClaudeIdentityVerification(accountId) {
+    this.assertProviderUsageReadsAllowed();
     // Re-check after waiting behind unrelated Claude work. Activation marks
     // its account before queueing and renewal records its account while
     // queued, so same-account work that arrived meanwhile becomes an honest
@@ -4197,6 +5624,7 @@ export class ModelDeckService {
   }
 
   async verifyClaudeIdentity(accountId) {
+    this.assertProviderUsageReadsAllowed();
     const account = this.store.getAccount(accountId);
     if (!account) throw serviceError('account not found', 404);
     if (account.provider !== 'claude') {
@@ -4332,12 +5760,15 @@ export class ModelDeckService {
     const account = this.store.getAccount(id);
     if (!account) throw new Error('account not found');
     if (!account.enabled) throw new Error('account is disabled');
+    this.requireManaged(account.provider);
+    this.assertNoProviderManagement(account.provider);
 
     let warnings = [];
     if (account.provider === 'claude') {
       this.beginClaudeActivation(id);
+      let activated;
       try {
-        return await this.withClaudeActivationLock(async () => {
+        activated = await this.withClaudeActivationLock(async () => {
           // Re-read after waiting: a queued activation must not revive a deleted
           // or newly disabled account.
           const latest = this.store.getAccount(id);
@@ -4356,12 +5787,122 @@ export class ModelDeckService {
       } finally {
         this.endClaudeActivation(id);
       }
+      activated.warnings.push(...await this.reconcileAccountTranscripts(activated.account));
+      return activated;
     } else {
       if (!this.codexActiveLink) throw new Error('Codex active profile link is not configured');
-      await this.activateCodexProfile(account.profileRef);
+      this.codexActivationCount += 1;
+      try {
+        await this.activateCodexProfile(account.profileRef);
+        const activated = this.setDefaultAccount(account.provider, account.id);
+        warnings.push(...await this.reconcileAccountTranscripts(activated));
+        return { account: activated, warnings };
+      } finally { this.codexActivationCount -= 1; }
     }
+  }
 
-    return { account: this.setDefaultAccount(account.provider, account.id), warnings };
+  async reconcileAccountTranscripts(account) {
+    // Only Claude and Codex resume by transcript path (CodeRabbit #652: a
+    // Grok activation would otherwise cache an unsafe-path warning forever).
+    if (account.provider !== 'claude' && account.provider !== 'codex') return [];
+    // Older Codex registrations can point outside the managed directory.
+    // They still activate, but sharing must never traverse those homes.
+    if (account.provider === 'codex') {
+      try {
+        if (fs.realpathSync(path.dirname(account.profileRef)) !== fs.realpathSync(this.codexProfilesDir)) return [];
+      } catch { return []; }
+    }
+    const previous = this.sharedTranscriptTasks.get(account.profileRef) || Promise.resolve();
+    const task = previous.catch(() => {}).then(async () => {
+      const latest = this.store.getAccount(account.id);
+      if (!latest || latest.profileRef !== account.profileRef) return [];
+      const result = await reconcileSharedTranscripts({
+        profilesDir: account.provider === 'claude' ? this.claudeProfilesDir : this.codexProfilesDir,
+        profileRef: account.profileRef, provider: account.provider,
+        ownedLinks: latest.metadata?.sharedTranscriptLinks,
+      });
+      const current = this.store.getAccount(account.id);
+      if (result.ownedLinks && current?.profileRef === account.profileRef) {
+        try {
+          this.store.saveAccount({ ...current, metadata: {
+            ...current.metadata, sharedTranscriptLinks: result.ownedLinks,
+          } });
+        } catch {
+          result.warning = 'Some transcript links could not be recorded. Retry account activation to reconcile them.';
+        }
+      }
+      if (result.warning) this.sharedTranscriptWarnings.set(account.profileRef, result.warning);
+      else this.sharedTranscriptWarnings.delete(account.profileRef);
+      this.sharedTranscriptCounts.delete(account.profileRef);
+      if (result.sharedTranscripts != null) {
+        this.sharedTranscriptCounts.set(account.profileRef, {
+          at: this.now(), value: { sharedTranscripts: result.sharedTranscripts },
+        });
+      }
+      try {
+        const log = result.warning ? console.error : console.log;
+        log(`[modeldeck] shared transcripts: examined=${result.examined} created=${result.created} pruned=${result.pruned}`
+          + (result.warning ? `; ${result.warning}` : ` present=${result.sharedTranscripts}`));
+      } catch { /* Logging cannot undo a successful activation. */ }
+      return result.warning ? [result.warning] : [];
+    });
+    this.sharedTranscriptTasks.set(account.profileRef, task);
+    try { return await task; }
+    finally {
+      if (this.sharedTranscriptTasks.get(account.profileRef) === task) this.sharedTranscriptTasks.delete(account.profileRef);
+    }
+  }
+
+  async reconcileActiveTranscripts(provider = null) {
+    for (const [name, activeLink] of [['claude', this.claudeActiveLink], ['codex', this.codexActiveLink]]) {
+      if (provider && name !== provider) continue;
+      try {
+        if (!(await fs.promises.lstat(activeLink)).isSymbolicLink()) continue;
+        const target = path.resolve(path.dirname(activeLink), await fs.promises.readlink(activeLink));
+        const account = this.store.listAccounts().find((item) => item.provider === name && path.resolve(item.profileRef) === target);
+        if (account) await this.reconcileAccountTranscripts(account);
+      } catch (error) {
+        if (error.code !== 'ENOENT') {
+          try { console.error('[modeldeck] shared transcripts: active profile could not be inspected'); } catch { /* Best effort. */ }
+        }
+      }
+    }
+  }
+
+  async reconcileCreatedProfileTranscripts(account) {
+    // Legacy adoption needs an empty destination. Defer until its successful
+    // flip; that path calls the same reconciler after the rollback boundary.
+    if (account.provider === 'claude') {
+      try {
+        if (!(await fs.promises.lstat(this.claudeActiveLink)).isSymbolicLink()) return;
+      } catch (error) { if (error.code !== 'ENOENT') return; }
+    }
+    await this.reconcileAccountTranscripts(account);
+    await this.reconcileActiveTranscripts(account.provider);
+  }
+
+  async accountSharedTranscriptState(account) {
+    const cached = this.sharedTranscriptCounts.get(account.profileRef);
+    if (this.sharedTranscriptCountTasks.has(account.profileRef)
+        || (cached && this.now() - cached.at < 30_000)) return cached?.value || {};
+    // Conversation counts are optional enrichment. Keep status/sign-in reads
+    // responsive while one background scan refreshes the last completed count.
+    const entry = { at: 0, value: cached?.value || {} };
+    this.sharedTranscriptCounts.set(account.profileRef, entry);
+    const pending = sharedTranscriptState({ profilesDir: this.claudeProfilesDir, profileRef: account.profileRef })
+      .then((value) => {
+        // Activation may have reconciled newer counts while this scan ran.
+        if (this.sharedTranscriptCounts.get(account.profileRef) === entry) {
+          entry.value = value;
+          entry.at = this.now();
+        }
+      }).finally(() => {
+        if (this.sharedTranscriptCountTasks.get(account.profileRef) === pending) {
+          this.sharedTranscriptCountTasks.delete(account.profileRef);
+        }
+      });
+    this.sharedTranscriptCountTasks.set(account.profileRef, pending);
+    return entry.value;
   }
 
   // Issue #66: counts running `claude` processes at activation time. Pinned
@@ -4417,8 +5958,9 @@ export class ModelDeckService {
           const { stdout } = await this.exec('/bin/launchctl', ['getenv', name], { timeout: 5_000, maxBuffer: 65_536 });
           const value = String(stdout ?? '').replace(/\n+$/, '');
           captured.launchd[name] = value === '' ? null : value;
-        } catch {
-          captured.launchd[name] = undefined;
+        } catch (error) {
+          // launchctl exits 1 with empty output when the variable is absent.
+          captured.launchd[name] = error.code === 1 && error.stdout === '' && error.stderr === '' ? null : undefined;
         }
       }
     }
@@ -4426,6 +5968,7 @@ export class ModelDeckService {
   }
 
   async restoreClaudeScopePins(captured) {
+    this.requireManaged('claude');
     if (!captured) return;
     const failures = [];
     if (captured.shellPin === null) {
@@ -4459,6 +6002,7 @@ export class ModelDeckService {
   }
 
   async scopeClaudeSecureStorage(profileRef) {
+    this.requireManaged('claude');
     const value = await fs.promises.realpath(profileRef);
     // Issue #66: refresh the shell pin first so new terminal sessions export
     // CLAUDE_CONFIG_DIR + CLAUDE_SECURESTORAGE_CONFIG_DIR (always the same
@@ -4526,6 +6070,7 @@ export class ModelDeckService {
   /// idempotent, so a consistent pair is untouched. No active profile (no
   /// symlink yet) means no pin to repair.
   async reconcileClaudeShellEnvFile() {
+    this.requireManaged('claude');
     let activeRealPath;
     try { activeRealPath = await this.realpath(this.claudeActiveLink); }
     catch (error) {
@@ -4537,6 +6082,7 @@ export class ModelDeckService {
   }
 
   async writeClaudeShellEnvFile(profileRealPath, proxyRouted = false) {
+    this.requireManaged('claude');
     const file = this.claudeShellEnvFile;
     // Issue #522: the Keychain service is resolved HERE, from the profile's
     // own recorded helper state, rather than passed by each caller — the
@@ -4554,6 +6100,22 @@ export class ModelDeckService {
     }
   }
 
+  async writeCodexShellEnvFile(profileRealPath) {
+    this.requireManaged('codex');
+    const file = this.codexShellEnvFile;
+    const temporary = `${file}.modeldeck-${crypto.randomUUID()}`;
+    try {
+      await fs.promises.mkdir(path.dirname(file), { recursive: true });
+      await fs.promises.writeFile(temporary, `if [ -z "${'${CODEX_HOME:-}'}" ]; then\n  export CODEX_HOME=${shellQuote(profileRealPath)}\nfi\n`, { mode: 0o600 });
+      await fs.promises.rename(temporary, file);
+    } finally { await fs.promises.rm(temporary, { force: true }); }
+  }
+
+  async installProviderShellHook(provider) {
+    this.requireManaged(provider);
+    return updateProviderShellHook({ target: this.configLintZshenvPath, provider, envFile: this[`${provider}ShellEnvFile`] });
+  }
+
   setDefaultAccount(provider, accountId) {
     const account = this.store.setDefault(provider, accountId);
     this.invalidateToolProbe();
@@ -4562,6 +6124,7 @@ export class ModelDeckService {
 
   async deleteAccount(accountId) {
     const account = this.store.getAccount(accountId);
+    if (account) this.assertNoProviderManagement(account.provider);
     await this.accountDetachProfile(account);
     const deleted = this.store.deleteAccount(accountId);
     if (deleted) {
@@ -4575,6 +6138,7 @@ export class ModelDeckService {
   }
 
   async activateCodexProfile(profileRef) {
+    this.requireManaged('codex');
     let activeStat = null;
     try { activeStat = await fs.promises.lstat(this.codexActiveLink); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -4594,6 +6158,7 @@ export class ModelDeckService {
       await fs.promises.unlink(temporaryLink).catch(() => {});
       throw new Error(`Codex account activation failed: ${errorMessage(error)}`);
     }
+    await this.writeCodexShellEnvFile(await fs.promises.realpath(profileRef));
   }
 
   async latestToolVersion(url) {
@@ -4654,6 +6219,7 @@ export class ModelDeckService {
 
   async accountAuthState(account) {
     if (!account?.profileRef) return 'unknown';
+    if (account.metadata?.claudeHomeNeedsVerification) return 'signin-required';
     if (account.provider === 'claude' && this.duplicateClaudeTokenAccountIds.has(account.id)) {
       return 'duplicate-token';
     }
@@ -4696,6 +6262,7 @@ export class ModelDeckService {
   // accountAuthState and never revisited here.
   signinReason(account, authState) {
     if (authState !== 'signin-required') return null;
+    if (account.metadata?.claudeHomeNeedsVerification) return 'missing';
     const lastError = account.id != null && this.accountRefreshErrors.get(account.id);
     if (lastError && SIGN_IN_REQUIRED_ERROR_PATTERN.test(lastError.message)) {
       return SIGN_IN_EXPIRED_ERROR_PATTERN.test(lastError.message) ? 'expired' : 'missing';
@@ -4716,7 +6283,8 @@ export class ModelDeckService {
   // directory, or no parseable JSON auth object. Once any parseable auth file
   // exists, absence of an account identity is affirmative `absent` state.
   async readProxyWeights({ includeEmpty = false } = {}) {
-    if (!this.cliproxyAuthDir) return null;
+    // The pin-compat harness also borrows this reader without a service/store.
+    if (this.proxyRoleRemote?.() || !this.cliproxyAuthDir) return null;
     let names;
     try { names = await fs.promises.readdir(this.cliproxyAuthDir); }
     catch { return null; }
@@ -4726,6 +6294,7 @@ export class ModelDeckService {
     const issues = [];
     let parseableFiles = 0;
     for (const name of names.sort()) {
+      if (this.proxyRoleRemote?.()) return null;
       if (!name.endsWith('.json')) continue;
       const file = path.join(this.cliproxyAuthDir, name);
       let handle;
@@ -4739,6 +6308,7 @@ export class ModelDeckService {
           issues.push({ path: file, reason: 'auth metadata is not a regular file' });
           continue;
         }
+        if (this.proxyRoleRemote?.()) return null;
         const source = await handle.readFile('utf8');
         const object = inspectJsonObjectDocument(source);
         const property = (key) => object.properties.findLast((item) => item.key === key);
@@ -4893,21 +6463,20 @@ export class ModelDeckService {
   // failure — no key, proxy down, unknown shape — the answer is null, meaning
   // UNKNOWN, and every downstream key is omitted so the UI renders nothing.
   async proxyCredentialHealth({ force = false } = {}) {
-    if (!this.cliproxyManagementKeyPath) return null;
+    if (this.proxyRoleRemote() || !this.cliproxyManagementKeyPath) return null;
     const now = this.proxyReloginNow();
     const cached = this.proxyCredentialHealthCache;
     if (!force && cached && now - cached.at < PROXY_CREDENTIAL_HEALTH_TTL_MS) {
       return cached.pending ? cached.pending : cached.value;
     }
     // Issue #539: the observation needs the proxy's raw `status` as well as
-    // the three-word health, because only `active` is a finished sign-in.
-    // proxy-relogin.mjs is untouched (#398) — the extra read happens here,
-    // over the same already-allowlisted fields.
+    // the health word, because only `active` is a finished sign-in.
+    // The extra read uses the same already-allowlisted fields.
     const probe = (async () => {
       try {
         const entries = await this.proxyReloginDriver.authFiles();
         return {
-          health: proxyCredentialHealthFromAuthFiles(entries),
+          health: proxyCredentialHealthFromAuthFiles(entries, now),
           active: proxyCredentialActiveIdentities(entries),
         };
       } catch {
@@ -4949,7 +6518,7 @@ export class ModelDeckService {
   //    Dating the repair to the last bad observation makes every failure the
   //    daemon cannot place before the sign-in keep the alert red.
   // 2. Only `active` is a finished sign-in. `refreshing` and `pending` map to
-  //    the same three-word health (nothing is broken yet), but claiming
+  //    the same `ok` health (nothing is broken yet), but claiming
   //    "signed in again" for a refresh nobody performed is exactly the false
   //    reassurance this issue exists to remove.
   observeProxyCredentialHealth(probe) {
@@ -4958,6 +6527,12 @@ export class ModelDeckService {
     const record = (provider, records) => {
       for (const [value, entry] of records) {
         const key = `${provider}:${value}`;
+        // A rate-limit reset is not a sign-in. Resting must not leave a
+        // broken observation that a later active verdict calls a repair.
+        if (entry.health === 'resting') {
+          this.proxyCredentialObservations.delete(key);
+          continue;
+        }
         const seen = this.proxyCredentialObservations.get(key);
         let lastBrokenAt = seen?.lastBrokenAt ?? null;
         let repairedAt = seen?.repairedAt ?? null;
@@ -5022,6 +6597,8 @@ export class ModelDeckService {
   }
 
   proxyReloginAvailabilityFor(account, managementKeyPresent) {
+    const remote = this.proxyRoleRemote();
+    if (remote) return { available: false, ...remote };
     return decideProxyReloginAvailability({
       provider: account.provider,
       baseUrl: this.cliproxyBaseUrl,
@@ -5037,11 +6614,13 @@ export class ModelDeckService {
   async startProxyRelogin(accountId) {
     const account = this.store.getAccount(accountId);
     if (!account) throw serviceError('account not found', 404);
+    const remote = this.proxyRoleRemote();
+    if (remote) throw Object.assign(serviceError(remote.reason, 409), remote);
     const availability = this.proxyReloginAvailabilityFor(
       account,
       await this.proxyReloginDriver.managementKeyPresent(),
     );
-    if (!availability.available) throw serviceError(availability.reason, 409);
+    if (!availability.available) throw Object.assign(serviceError(availability.reason, 409), availability);
     if (this.activeProxyReloginSession(accountId) || this.proxyReloginStarts.has(accountId)) {
       throw serviceError('a proxy sign-in is already in progress for this account', 409);
     }
@@ -5051,6 +6630,8 @@ export class ModelDeckService {
     try {
       started = await inFlight;
     } catch (error) {
+      const remote = this.proxyRoleRemote();
+      if (remote) throw Object.assign(serviceError(remote.reason, 409), remote);
       const reason = error instanceof ProxyReloginError ? error.reason : null;
       throw serviceError(
         proxyReloginFailureText(reason, { status: error?.status ?? null }),
@@ -5078,6 +6659,8 @@ export class ModelDeckService {
   async proxyReloginState(accountId) {
     const account = this.store.getAccount(accountId);
     if (!account) throw serviceError('account not found', 404);
+    const remote = this.proxyRoleRemote();
+    if (remote) return { accountId, provider: account.provider, phase: 'idle', available: false, ...remote };
     const session = this.proxyReloginSessions.get(accountId);
     if (!session) {
       const availability = this.proxyReloginAvailabilityFor(
@@ -5090,6 +6673,7 @@ export class ModelDeckService {
         phase: 'idle',
         available: availability.available,
         ...(availability.reason ? { reason: availability.reason } : {}),
+        ...(availability.code ? { code: availability.code } : {}),
       };
     }
     // Re-reading through activeProxyReloginSession applies the expiry rule.
@@ -5099,6 +6683,10 @@ export class ModelDeckService {
     try {
       status = await this.proxyReloginDriver.status(session.state);
     } catch (error) {
+      // A role change during the key read surfaces here as a transport
+      // error; report the role, not a failed sign-in (#784 review).
+      const remote = this.proxyRoleRemote();
+      if (remote) return { accountId, provider: account.provider, phase: 'idle', available: false, ...remote };
       session.phase = proxyReloginNextPhase(session.phase, 'transport-error');
       session.detail = proxyReloginFailureText(
         error instanceof ProxyReloginError ? error.reason : null,
@@ -5134,6 +6722,8 @@ export class ModelDeckService {
   async cancelProxyRelogin(accountId) {
     const account = this.store.getAccount(accountId);
     if (!account) throw serviceError('account not found', 404);
+    const remote = this.proxyRoleRemote();
+    if (remote) throw Object.assign(serviceError(remote.reason, 409), remote);
     const session = this.activeProxyReloginSession(accountId);
     if (!session) throw serviceError(proxyReloginFailureText('no-session'), 409);
     let cancelledUpstream = false;
@@ -5147,6 +6737,8 @@ export class ModelDeckService {
   async joinProxyPool(accountId) {
     const account = this.store.getAccount(accountId);
     if (!account) throw serviceError('account not found', 404);
+    const remote = this.proxyRoleRemote();
+    if (remote) throw Object.assign(serviceError(remote.reason, 409), remote);
     if (account.provider !== 'claude' && account.provider !== 'codex') {
       throw serviceError('proxy-pool login is only supported for claude and codex accounts', 400);
     }
@@ -5165,6 +6757,8 @@ export class ModelDeckService {
   }
 
   async performProxyPoolJoin(account) {
+    const remote = this.proxyRoleRemote();
+    if (remote) throw Object.assign(serviceError(remote.reason, 409), remote);
     if (!this.cliproxyAuthDir) {
       throw serviceError('CLIProxyAPI auth directory is not configured', 409);
     }
@@ -5214,6 +6808,8 @@ export class ModelDeckService {
     }
 
     const args = ['-config', configFile, account.provider === 'claude' ? '-claude-login' : '-codex-login'];
+    const remoteBeforeSpawn = this.proxyRoleRemote();
+    if (remoteBeforeSpawn) throw Object.assign(serviceError(remoteBeforeSpawn.reason, 409), remoteBeforeSpawn);
     let child;
     try {
       child = this.spawn(binary, args, {
@@ -5258,8 +6854,24 @@ export class ModelDeckService {
       settleChild({ kind: 'exit', code: child.exitCode, signal: child.signalCode });
     }
 
+    // Stops the login helper: SIGTERM, then SIGKILL if it outlives the grace.
+    const stopChild = async () => {
+      try { child.kill?.('SIGTERM'); } catch { /* best-effort cleanup */ }
+      await this.proxyJoinWait(childSettled, this.proxyJoinTerminationGraceMs);
+      if (!childOutcome) {
+        try { child.kill?.('SIGKILL'); } catch { /* best-effort cleanup */ }
+        await this.proxyJoinWait(childSettled, this.proxyJoinTerminationGraceMs);
+      }
+    };
     const startedAt = this.proxyJoinNow();
     while (true) {
+      const remote = this.proxyRoleRemote();
+      if (remote) {
+        // A helper left running could still finish its browser sign-in and
+        // write into the local pool this Mac no longer manages (#784 review).
+        if (!childOutcome) await stopChild();
+        throw Object.assign(serviceError(remote.reason, 409), remote);
+      }
       const pool = await this.readProxyWeights();
       if (this.proxyPoolFor(account, pool) === 'member') {
         return {
@@ -5286,12 +6898,7 @@ export class ModelDeckService {
       }
       const elapsed = Math.max(0, this.proxyJoinNow() - startedAt);
       if (elapsed >= this.proxyJoinTimeoutMs) {
-        try { child.kill?.('SIGTERM'); } catch { /* best-effort cleanup */ }
-        await this.proxyJoinWait(childSettled, this.proxyJoinTerminationGraceMs);
-        if (!childOutcome) {
-          try { child.kill?.('SIGKILL'); } catch { /* best-effort cleanup */ }
-          await this.proxyJoinWait(childSettled, this.proxyJoinTerminationGraceMs);
-        }
+        await stopChild();
         const termination = childOutcome?.kind === 'exit'
           ? (childOutcome.signal
             ? `terminated by ${String(childOutcome.signal).replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64)}`
@@ -5462,7 +7069,7 @@ export class ModelDeckService {
     if (active) {
       try {
         shellEnvWired = (await fs.promises.readFile(this.claudeShellEnvFile, 'utf8'))
-          .includes(`find-generic-password -s ${service} -w`);
+          .includes(clientKeyShellFetch(service));
       } catch { shellEnvWired = false; }
     }
     // The two writes are separate files and cannot be atomic together, so
@@ -5485,8 +7092,9 @@ export class ModelDeckService {
       shellEnvWired,
       // D6/§2.5: the shared item is left in place and its value stays in
       // `api-keys`, so live shells that read it at startup keep working —
-      // their requests attribute as honest NULL, never guessed.
-      legacySharedKeyStillAdmitted: record?.mode === 'per-profile',
+      // their requests attribute as honest NULL, never guessed. Remote
+      // installs admit only the new profile key, not this client's legacy key.
+      legacySharedKeyStillAdmitted: record?.mode === 'per-profile' && !this.proxyRoleRemote(),
       // Computed from EVIDENCE, never from the recorded stage alone. A stage
       // left over from an earlier migration — after an unwire removed the
       // helper, say — must not report a profile as wired when neither file
@@ -5505,23 +7113,36 @@ export class ModelDeckService {
   /// method performs the third stage only, the two files the daemon owns, and
   /// REFUSES until the app reports the consented config write landed: wiring
   /// a helper to a key `api-keys` does not carry would 401 every request.
+  /// In remote role the pool operator instead attests to verified host
+  /// admission; local config-write consent is refused there (issue #786).
   ///
   /// Resumable: each stage is persisted as it completes, so a crash between
   /// settings.json and the shell env file is picked up by the next call
   /// instead of being redone or silently left half-applied.
   async migrateClaudeClientKeyHelper(accountId, input = {}) {
+    this.requireManaged('claude');
+    this.assertNoProviderManagement('claude');
     const account = this.store.getAccount(accountId);
     if (!account) throw serviceError('account not found', 404);
     if (account.provider !== 'claude') {
       throw serviceError('client key wiring is only supported for claude accounts', 400);
     }
-    if (input?.configWriteVerified !== true) {
-      throw serviceError(
-        'per-profile client key migration needs the consented config write to have landed first; '
-        + 'the proxy would reject a key its api-keys list does not carry',
-        409,
-      );
-    }
+    const assertRole = () => {
+      if (this.proxyRoleRemote()) {
+        if (input?.configWriteVerified === true || input?.poolHostVerified !== true) {
+          throw Object.assign(serviceError('block local key setup in remote role; a verified pool host install is required', 409),
+            { code: 'proxy-role-remote' });
+        }
+      } else if (input?.poolHostVerified === true) {
+        throw Object.assign(serviceError('pool host installs are only accepted in remote role', 409), { code: 'proxy-role-host' });
+      } else if (input?.configWriteVerified !== true) {
+        throw serviceError(
+          'per-profile client key migration needs the consented config write to have landed first; '
+          + 'the proxy would reject a key its api-keys list does not carry', 409,
+        );
+      }
+    };
+    assertRole();
     const service = clientKeyService(account.id);
     await this.assertClientKeyItemPresent(service);
     return this.withClaudeActivationLock(async () => {
@@ -5530,7 +7151,10 @@ export class ModelDeckService {
       const profileRef = managedClaudeProfile(latest.profileRef, this.claudeProfilesDir);
       return this.withClaudeProfileSettingsLock(
         profileRef,
-        () => this.applyClaudeClientKeyMigration(latest, profileRef, service),
+        () => {
+          assertRole();
+          return this.applyClaudeClientKeyMigration(latest, profileRef, service);
+        },
       );
     });
   }
@@ -5663,6 +7287,8 @@ export class ModelDeckService {
   }
 
   async setProxyRouting(accountId, enabled) {
+    this.requireManaged('claude');
+    this.assertNoProviderManagement('claude');
     const account = this.store.getAccount(accountId);
     if (!account) throw serviceError('account not found', 404);
     if (account.provider !== 'claude') {
@@ -5689,6 +7315,7 @@ export class ModelDeckService {
   }
 
   async updateClaudeProxyRoutingSettings(account, profileRef, enabled) {
+    this.requireManaged('claude');
     this.assertClaudeProxyRoutingIdle(account.id);
     const settingsPath = path.join(profileRef, 'settings.json');
     let raw = null;
@@ -5849,7 +7476,7 @@ export class ModelDeckService {
     // read, never per account. Both answer "unknown" (null / false) without a
     // management key, which is exactly the state a fixture — and a fresh
     // managed install awaiting #431 — is in.
-    const [proxyWeights, proxyHealth, proxyManagementKeyPresent] = await Promise.all([
+    const [proxyWeights, proxyHealth, proxyManagementKeyPresent] = this.proxyRoleRemote() ? [null, null, false] : await Promise.all([
       this.readProxyWeights(),
       this.proxyCredentialHealth(),
       this.proxyReloginDriver.managementKeyPresent(),
@@ -5886,6 +7513,8 @@ export class ModelDeckService {
             at: storedAttempt.at,
             outcome: storedAttempt.outcome,
             mechanism: storedAttempt.mechanism ?? null,
+            ...(storedAttempt.cause ? { cause: storedAttempt.cause } : {}),
+            ...(storedAttempt.outcome === 'failed' && storedAttempt.detail ? { detail: storedAttempt.detail } : {}),
             // Issue #263, additive: why the cheap no-flip rung was declined.
             // A bare `busy` hid this defect for four releases — it read as
             // "a session is in the way" when the truth was "the CLI named
@@ -5907,6 +7536,9 @@ export class ModelDeckService {
           // child reads a scratch settings context that has no helper.
           ...(override.helperRouted ? { helperRouted: true } : {}),
           lastAttempt,
+          consecutiveFailures: Number.isInteger(account.metadata?.claudeRenewal?.consecutiveFailures)
+            ? account.metadata.claudeRenewal.consecutiveFailures
+            : 0,
           ...(storedAttempt?.restoreFailed ? { error: storedAttempt.detail } : {}),
         };
       }
@@ -5935,8 +7567,13 @@ export class ModelDeckService {
         ? this.proxyReloginAvailabilityFor(account, proxyManagementKeyPresent)
         : null;
       const publicAccount = this.accountForPublicResponse(account);
+      const transcripts = account.provider === 'claude'
+        ? await this.accountSharedTranscriptState(account) : {};
+      const transcriptWarning = this.sharedTranscriptWarnings.get(account.profileRef);
       return {
         ...publicAccount,
+        ...transcripts,
+        ...(transcriptWarning ? { sharedTranscriptsWarning: transcriptWarning } : {}),
         authState,
         ...(signinReason ? { signinReason } : {}),
         ...(lastRefreshError ? { lastRefreshError } : {}),
@@ -5966,6 +7603,7 @@ export class ModelDeckService {
 
   accountForPublicResponse(account) {
     const metadata = { ...account.metadata };
+    delete metadata.sharedTranscriptLinks;
     if (metadata.claudeRenewal && typeof metadata.claudeRenewal === 'object') {
       metadata.claudeRenewal = { ...metadata.claudeRenewal };
       delete metadata.claudeRenewal.postExpiryGuardUntil;
@@ -5974,6 +7612,7 @@ export class ModelDeckService {
   }
 
   async providerActivationState(provider, activeLink, accounts) {
+    if (!this.isProviderManaged(provider)) return { state: 'unmanaged' };
     let activeStat;
     try { activeStat = await fs.promises.lstat(activeLink); }
     catch (error) {
@@ -6074,7 +7713,7 @@ export class ModelDeckService {
   // Presence checks only — auth contents stay CLIProxyAPI's business. Cheap:
   // two existsSync per state read, no network, no timer, no polling.
   managedProxyStatus() {
-    const configDir = this.cliproxyConfigDir;
+    const configDir = this.proxyRoleRemote() ? null : this.cliproxyConfigDir;
     if (!configDir) {
       return {
         baseUrl: this.cliproxyBaseUrl,
@@ -6186,6 +7825,57 @@ export class ModelDeckService {
     });
   }
 
+  listPoolClientKeys() {
+    const remote = this.proxyRoleRemote();
+    if (remote) throw Object.assign(serviceError(remote.reason, 409), { code: remote.code });
+    return this.store.poolClientKeys().map(({ keySha256, ...entry }) => ({ ...entry, hashPrefix: keySha256.slice(0, 8) }));
+  }
+
+  updatePoolClientKeys(input) {
+    this.listPoolClientKeys(); // Host-only, including before validation or a write.
+    if (!isJsonObject(input) || ['add', 'revoke', 'revokeWhere'].filter((key) => Object.hasOwn(input, key)).length !== 1) {
+      throw serviceError('supply exactly one of add, revoke or revokeWhere', 400);
+    }
+    if (Object.hasOwn(input, 'revokeWhere')) {
+      const where = poolKeySelection(input.revokeWhere);
+      if (where.keySha256s.length + where.hashPrefixes.length > CLIENT_KEY_REPORT_MAX_ENTRIES) {
+        throw serviceError('pool client keys must be a bounded array', 400);
+      }
+      const candidates = this.store.poolClientKeys().filter((row) => row.machine === where.machine
+        && (!Object.hasOwn(where, 'profileSlug') || row.profileSlug === where.profileSlug));
+      const hashes = new Set(where.keySha256s);
+      const prefixes = new Set(where.hashPrefixes);
+      const seen = new Set();
+      // Check all rows, including revoked ones, before any mutation. A stale
+      // prefix must still identify exactly one row in this selection.
+      for (const row of candidates) {
+        const prefix = row.keySha256.slice(0, 8);
+        if (!prefixes.has(prefix)) continue;
+        if (seen.has(prefix)) throw serviceError(`ambiguous hash prefix ${prefix}; no rows revoked`, 409);
+        seen.add(prefix);
+      }
+      const selected = candidates.filter((row) => !row.revokedAt
+        && (hashes.has(row.keySha256) || prefixes.has(row.keySha256.slice(0, 8))));
+      const at = new Date(this.now()).toISOString();
+      for (const row of selected) this.store.revokePoolClientKey(row.keySha256, at);
+      return { keys: this.listPoolClientKeys(), revokedPrefixes: selected.map((row) => row.keySha256.slice(0, 8)) };
+    }
+    const adding = Object.hasOwn(input, 'add');
+    const items = adding ? input.add : input.revoke;
+    if (!Array.isArray(items) || items.length > CLIENT_KEY_REPORT_MAX_ENTRIES) {
+      throw serviceError('pool client keys must be a bounded array', 400);
+    }
+    // Validate the entire batch before any row changes. Neither operation
+    // admits raw keys or copies arbitrary caller fields into the store.
+    const entries = items.map(adding ? poolKeyEntry : assertPoolKeyHash);
+    const at = new Date(this.now()).toISOString();
+    for (const entry of entries) {
+      if (adding) this.store.addPoolClientKey(entry, at);
+      else this.store.revokePoolClientKey(entry, at);
+    }
+    return { keys: this.listPoolClientKeys() };
+  }
+
   reportManagedProxy(input) {
     const report = managedProxyAppReport(input);
     this.managedProxyAppReport = {
@@ -6205,6 +7895,9 @@ export class ModelDeckService {
   // the account is benched; the alert's recorded scope is pool members only.
   memberBlackoutStatus(accounts) {
     const alerts = [];
+    // Issue #827: a remote Mac's request archive stopped when it went
+    // remote; its old streaks say nothing about the hub's pool now.
+    if (this.proxyRoleRemote()) return { threshold: MEMBER_BLACKOUT_FAILURE_THRESHOLD, alerts };
     for (const account of accounts) {
       if (!account.enabled || account.proxyPool !== 'member' || account.proxyWeight === 0) continue;
       const selector = account.provider === 'claude'
@@ -6226,13 +7919,19 @@ export class ModelDeckService {
         ? this.proxyCredentialRepairedAt(account)
         : null;
       const repairedPending = isLaterInstant(repairedAt, streak.lastFailureAt);
+      // Issue #572, additive (the #149/#174 discipline — an older app simply
+      // keeps the red state): overload-class failures get the honest remedy
+      // and a marker the app renders in the #539 quiet style. Evidence
+      // clearing is untouched — no timer, a routed success still clears it.
+      const transient = memberBlackoutTransientStatus(streak.statusCode);
       alerts.push({
         accountId: account.id,
         provider: account.provider,
         label: account.label,
         ...streak,
         ...(repairedPending ? { repairedPending: true, repairedAt } : {}),
-        remedy: MEMBER_BLACKOUT_REMEDY,
+        ...(transient ? { transient: true } : {}),
+        remedy: transient ? MEMBER_BLACKOUT_TRANSIENT_REMEDY : MEMBER_BLACKOUT_REMEDY,
       });
     }
     alerts.sort((left, right) => (
@@ -6242,6 +7941,33 @@ export class ModelDeckService {
     return { threshold: MEMBER_BLACKOUT_FAILURE_THRESHOLD, alerts };
   }
 
+  providerManagementBlocked() {
+    const reasons = {};
+    for (const provider of ['claude', 'codex']) {
+      if (provider === 'claude' && this.isProviderManaged(provider)) {
+        reasons[provider] = CLAUDE_UNMANAGE_UNAVAILABLE_REASON;
+        continue;
+      }
+      try { this.assertProviderIdle(provider); }
+      catch (error) { reasons[provider] = error.message; continue; }
+      if (provider === 'claude' && this.store.getSettings().sharedUserScopeEnabled) {
+        reasons[provider] = 'Turn off shared Claude settings before changing account switching.';
+      } else if (this.isProviderManaged(provider)) {
+        const accounts = this.store.listAccounts().filter((account) => account.provider === provider);
+        if (accounts.length !== 1) reasons[provider] = 'Keep one account to turn off account switching.';
+        else {
+          try {
+            const home = this[`${provider}ActiveLink`];
+            if (!fs.lstatSync(home).isSymbolicLink() || fs.realpathSync(home) !== fs.realpathSync(accounts[0].profileRef)) {
+              reasons[provider] = 'Activate the remaining account before turning off account switching.';
+            }
+          } catch { reasons[provider] = 'Activate the remaining account before turning off account switching.'; }
+        }
+      }
+    }
+    return reasons;
+  }
+
   async state() {
     const value = this.store.state();
     const [accounts, claudeActivation, codexActivation] = await Promise.all([
@@ -6249,23 +7975,46 @@ export class ModelDeckService {
       this.providerActivationState('claude', this.claudeActiveLink, value.accounts),
       this.providerActivationState('codex', this.codexActiveLink, value.accounts),
     ]);
+    // A role PUT can finish while account/activation reads are in flight.
+    // Never publish old local pool evidence as part of a remote response.
+    if (this.proxyRoleRemote()) {
+      for (const account of accounts) {
+        for (const key of ['proxyPool', 'proxyWeight', 'proxyFableExcluded', 'proxyCredential', 'proxyCredentialDetail', 'proxyRelogin']) {
+          delete account[key];
+        }
+      }
+      this.applyPoolHubFields(accounts);
+    }
     const claudeSecureStorage = this.claudeSecureStorage.value == null && claudeActivation.resolvedProfileRef
       ? { ...this.claudeSecureStorage, value: claudeActivation.resolvedProfileRef }
       : this.claudeSecureStorage;
-    return {
+    const result = {
       ...value,
       accounts,
+      usage: this.withPoolHubUsage(value.usage, accounts),
+      pageCards: this.poolHubPageCards(accounts),
+      codexProfilesDir: this.codexProfilesDir,
       activation: { claude: claudeActivation, codex: codexActivation },
+      managed: { claude: this.isProviderManaged('claude'), codex: this.isProviderManaged('codex') },
+      managementBlocked: this.providerManagementBlocked(),
       claudeSecureStorage,
       scheduler: this.refreshSchedulerStatus(),
       usageQueue: this.usageQueueStatus(),
+      proxy: this.poolHubState(),
       warehouseIngest: this.warehouseIngestStatus(),
       daemon: this.daemonRuntimeStatus(),
+      ...(this.codexProfilesMigration ? { codexProfilesMigration: this.codexProfilesMigration } : {}),
       managedProxy: this.managedProxyStatus(),
       memberBlackout: this.memberBlackoutStatus(accounts),
       modelDrop: this.modelDropStatus(accounts, value.usage),
       sharedScope: this.sharedScope.status(),
     };
+    if (this.usageSnapshotPruneWaitingForState) {
+      this.usageSnapshotPruneWaitingForState = false;
+      // Let the first response leave before starting synchronous maintenance.
+      this.scheduleUsageSnapshotPrune(0);
+    }
+    return result;
   }
 
   async providerAuthState(provider, activeLink) {
@@ -6394,6 +8143,19 @@ export class ModelDeckService {
     return resolved;
   }
 
+  // Public issue #2: the path every daemon-side spawn of a provider CLI
+  // should use. Absolute when PATH or the install-dir fallback can see the
+  // binary; otherwise the bare name unchanged, so the caller's own ENOENT
+  // handling still produces its "<CLI> is not installed" message rather
+  // than a resolver error the UI does not know how to word.
+  async spawnableToolPath(binary) {
+    try {
+      return await this.toolExecutablePath(binary);
+    } catch {
+      return binary;
+    }
+  }
+
   // Issue #2: the first executable match for `binary` in the known install
   // directories the daemon's static PATH cannot express, or '' when none.
   async toolPathFallback(binary) {
@@ -6490,7 +8252,7 @@ export class ModelDeckService {
       ));
       return authFlagged ? { ...account, authFlagged } : account;
     });
-    return evaluateWorstCapacity(this.store.latestUsage(), accounts, {
+    return evaluateWorstCapacity(this.withPoolHubUsage(this.store.latestUsage(), accounts), accounts, {
       thresholdPercent: settings.notificationThresholdPercent,
       criticalPercent: options.criticalPercent ?? 10,
       now: options.now ?? this.now(),
@@ -6506,7 +8268,7 @@ export class ModelDeckService {
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) throw new Error(`launch directory does not exist: ${cwd}`);
 
     if (provider === 'claude') {
-      const profileRef = managedClaudeProfile(account.profileRef, this.claudeProfilesDir);
+      const profileRef = this.providerProfileRef(account);
       // Adversarial review of #278, blocker 1: the MAPPED account decides
       // the credential, not the shell the launch happens from. A proxied
       // shell launching a direct account must not carry ModelDeck's proxy

@@ -147,8 +147,30 @@ function readOnlyDatabaseImage(dbPath) {
 // margin. The newest row is protected independently of age for idle accounts.
 export const USAGE_SNAPSHOT_RETENTION_DAYS = 90;
 export const USAGE_SNAPSHOT_PRUNE_BATCH_SIZE = 500;
+// Keep usage indexes hot across reads of multi-gigabyte databases (64 MiB).
+const SQLITE_PAGE_CACHE_KIB = 65_536;
+// Issue #701: lock waits. Opening tolerates another process's one-time
+// auto_vacuum conversion; serving keeps the short wait so a stray writer
+// can never hold the serve loop for longer than the app's health timeout.
+export const SQLITE_OPEN_BUSY_TIMEOUT_MS = 30_000;
+export const SQLITE_RUNTIME_BUSY_TIMEOUT_MS = 5_000;
+export const OTEL_QUARANTINE_RETENTION_DAYS = 7;
+export const OTEL_QUARANTINE_MAX_ROWS = 50_000;
+export const OTEL_QUARANTINE_PRUNE_BATCH_SIZE = 500;
 export const REQUEST_USAGE_RETENTION_DAYS = 400;
 export const REQUEST_USAGE_PRUNE_BATCH_SIZE = 500;
+// Issue #701: the OTLP metric and event tables had no retention at all
+// (382k rows in five weeks on one machine). Nothing reads them yet (#342
+// scoped views out); the receipts arc's 13-month rule (charter 0033) is the
+// widest window any future reader could claim, so that is the bound.
+export const OTEL_HISTORY_RETENTION_DAYS = 400;
+export const OTEL_HISTORY_PRUNE_BATCH_SIZE = 500;
+// Issue #701: pages freed by every prune above stay in the file until a
+// VACUUM (1.8 GB of a 2.9 GB file on Tim's Mac). Reclaim them incrementally,
+// a bounded number of pages per pass, so the file tracks live data without a
+// full-file rewrite while the daemon serves. Only meaningful once the file
+// has been converted to incremental auto_vacuum (see migrateAutoVacuum).
+export const SQLITE_RECLAIM_PAGES_PER_PASS = 2_048;
 // Raw history retains the newest rows; truncated=true means older matching
 // observations were omitted from the response.
 export const USAGE_HISTORY_RAW_LIMIT = 10_000;
@@ -162,12 +184,18 @@ export const ACCOUNT_COLORS = Object.freeze({
 });
 
 export const DEFAULT_SETTINGS = Object.freeze({
+  claudeManaged: null,
+  codexManaged: null,
   autoRefreshEnabled: true,
   // Issue #176: expired Claude OAuth credentials may be renewed through the
   // provider CLI after the normal scheduled refresh identifies them. This is
   // independently switchable from usage refreshes so the background
   // invocation can be stopped without making the deck stale.
   autoRenewEnabled: true,
+  // Off on a Mac whose usage comes only from what the provider programs hand
+  // over (#847, Tim 2026-11-19): ModelDeck then makes no usage call with a
+  // stored sign-in and renews none, on a schedule or on request.
+  providerUsageReadsEnabled: true,
   // Issue #342: the unauthenticated OTLP exporter endpoints are reachable
   // only over the daemon's loopback listener and remain absent until the
   // operator explicitly enables collection.
@@ -194,6 +222,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
   // operator-owned cutover switch: release day retires both old consumers,
   // then enables the guarded daemon consumer in the same motion.
   usageQueueConsumerEnabled: false,
+  // Issue #784: only the pool host manages proxy state. Older installs keep
+  // today's host behavior until the operator selects a remote pool.
+  proxyRole: 'host',
+  poolHubUrl: '',
   layout: 'two-column',
   defaultSort: 'next-reset',
   notificationThresholdPercent: 25,
@@ -241,9 +273,40 @@ export const DEFAULT_SETTINGS = Object.freeze({
   extraClaudeScanRoots: Object.freeze([]),
 });
 
+function normalizePoolHubUrl(value) {
+  const message = 'poolHubUrl must be empty or an absolute http/https URL of at most 256 characters, without credentials, query or fragment, on a single-label host, .ts.net host or 100.64.0.0/10 IPv4 address';
+  if (value === '') return '';
+  if (typeof value !== 'string' || value.length > 256 || !/^https?:\/\//i.test(value)
+    || /[\s\\?#]/.test(value)) throw new Error(message);
+  let url;
+  try { url = new URL(value); } catch { throw new Error(message); }
+  const host = url.hostname;
+  if (host.split('.')[0] === 'localhost' || host.endsWith('-localhost') || host === 'broadcasthost') {
+    throw new Error(message);
+  }
+  const octets = host.split('.').map(Number);
+  const ipv4 = /^\d+\.\d+\.\d+\.\d+$/.test(host);
+  const allowed = ipv4
+    ? octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127
+    : /^[a-z0-9-]+$/.test(host) || /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net$/.test(host);
+  if (!allowed || url.username || url.password || value.slice(value.indexOf('//') + 2).split('/')[0].includes('@')) {
+    throw new Error(message);
+  }
+  const normalized = `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
+  if (normalized.length > 256) throw new Error(message);
+  return normalized;
+}
+
 function validateSetting(key, value) {
   if (!Object.hasOwn(DEFAULT_SETTINGS, key)) throw new Error(`unknown setting: ${key}`);
-  if (['autoRefreshEnabled', 'autoRenewEnabled', 'otelReceiverEnabled', 'autoRefreshIntervalCustomized', 'pauseWhileActive', 'sharedUserScopeEnabled', 'usageAnalyticsEnabled', 'usageQueueConsumerEnabled'].includes(key) && typeof value !== 'boolean') {
+  if (key === 'poolHubUrl') normalizePoolHubUrl(value);
+  if (key === 'proxyRole' && !['host', 'remote'].includes(value)) {
+    throw new Error('proxyRole must be host or remote');
+  }
+  if (['claudeManaged', 'codexManaged'].includes(key) && value !== null && typeof value !== 'boolean') {
+    throw new Error(`${key} must be a boolean or null`);
+  }
+  if (['autoRefreshEnabled', 'autoRenewEnabled', 'providerUsageReadsEnabled', 'otelReceiverEnabled', 'autoRefreshIntervalCustomized', 'pauseWhileActive', 'sharedUserScopeEnabled', 'usageAnalyticsEnabled', 'usageQueueConsumerEnabled'].includes(key) && typeof value !== 'boolean') {
     throw new Error(`${key} must be a boolean`);
   }
   if (key === 'autoRefreshIntervalSeconds'
@@ -901,17 +964,39 @@ export class Store {
     if (readOnly) {
       this.db = new DatabaseSync(':memory:');
       this.db.deserialize(readOnlyDatabaseImage(dbPath));
-      this.db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;');
+      this.db.exec(`PRAGMA query_only = ON; PRAGMA busy_timeout = 5000; PRAGMA cache_size = -${SQLITE_PAGE_CACHE_KIB};`);
       return;
     }
     if (dbPath !== ':memory:') fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+    // Issue #701 (CodeRabbit, PR #702): while opening, wait up to 30 s so a
+    // second writable opener (a script, the CLI) sits out another process's
+    // one-time auto_vacuum conversion (~4 s per GB) instead of failing with
+    // SQLITE_BUSY. Astra round 2: the serve loop must NOT inherit that wait
+    // (a stray writer would freeze every request for half a minute), so the
+    // runtime timeout is restored before the constructor returns.
+    this.db.exec(`PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = ${SQLITE_OPEN_BUSY_TIMEOUT_MS}; PRAGMA cache_size = -${SQLITE_PAGE_CACHE_KIB};`);
     this.migrate();
+    if (dbPath !== ':memory:') this.migrateAutoVacuum();
+    this.db.exec(`PRAGMA busy_timeout = ${SQLITE_RUNTIME_BUSY_TIMEOUT_MS}`);
     if (dbPath !== ':memory:') {
       fs.chmodSync(path.dirname(dbPath), 0o700);
       fs.chmodSync(dbPath, 0o600);
     }
+  }
+
+  /// Issue #701: switch the file to incremental auto_vacuum so freed pages
+  /// can be handed back a bounded chunk at a time (reclaimFreePages). The
+  /// mode change only takes effect through a full VACUUM, so this is a
+  /// one-time rewrite of the file on the first open after it ships (about
+  /// 4 s per GB measured on Tim's Mac) and a no-op on every later open. It
+  /// also collapses whatever free space the file already carries.
+  migrateAutoVacuum() {
+    if (this.db.prepare('PRAGMA auto_vacuum').get().auto_vacuum === 2) return false;
+    const startedAt = Date.now();
+    this.db.exec('PRAGMA auto_vacuum = INCREMENTAL; VACUUM;');
+    console.error(`[modeldeck] database converted to incremental auto_vacuum in ${((Date.now() - startedAt) / 1_000).toFixed(1)} s`);
+    return true;
   }
 
   /// Decision 0035: the accounts table's provider CHECK predates Grok, and
@@ -1503,6 +1588,17 @@ export class Store {
         created_at TEXT NOT NULL
       );
 
+      -- Remote hashes outlive app reports and revocation, so delayed usage
+      -- still attributes to the machine that held the key (issue #786).
+      CREATE TABLE IF NOT EXISTS pool_client_keys (
+        key_sha256 TEXT PRIMARY KEY,
+        machine TEXT NOT NULL,
+        profile_slug TEXT,
+        profile_label TEXT,
+        created_at TEXT NOT NULL,
+        revoked_at TEXT
+      );
+
       -- The last report generation applied. The app persists a monotonic
       -- generation and re-reports full state on every handshake; recording
       -- what we applied is what lets a replayed or out-of-order report be
@@ -1657,10 +1753,18 @@ export class Store {
     if (!input.profileRef?.trim()) throw new Error('profile reference is required');
     let profileRef = input.profileRef.trim();
     if (input.provider === 'codex') {
-      const canonical = canonicalDirectory(profileRef, 'CODEX_HOME');
-      if (process.getuid && canonical.stat.uid !== process.getuid()) throw new Error('CODEX_HOME must be owned by the current user');
-      if ((canonical.stat.mode & 0o077) !== 0) throw new Error(`CODEX_HOME must use owner-only permissions (chmod 700 ${canonical.path})`);
-      profileRef = canonical.path;
+      const managed = this.getSettings().codexManaged === true;
+      // The service restricts unmanaged registrations to the real default home.
+      // A fresh login may not have created it yet; never mkdir or chmod it here.
+      if (managed || fs.existsSync(profileRef)) {
+        const canonical = canonicalDirectory(profileRef, 'CODEX_HOME');
+        if (process.getuid && canonical.stat.uid !== process.getuid()) throw new Error('CODEX_HOME must be owned by the current user');
+        if (managed && (canonical.stat.mode & 0o077) !== 0) throw new Error(`CODEX_HOME must use owner-only permissions (chmod 700 ${canonical.path})`);
+        profileRef = canonical.path;
+      } else {
+        if (!path.isAbsolute(profileRef)) throw new Error('CODEX_HOME must be an absolute path');
+        profileRef = path.resolve(profileRef);
+      }
       for (const account of this.listAccounts().filter((item) => item.provider === 'codex' && item.id !== input.id)) {
         if (profileRef === account.profileRef || profileRef.startsWith(`${account.profileRef}${path.sep}`) || account.profileRef.startsWith(`${profileRef}${path.sep}`)) {
           if (profileRef !== account.profileRef) throw new Error('CODEX_HOME profiles cannot be nested inside one another');
@@ -1693,6 +1797,25 @@ export class Store {
     );
     if (input.isDefault) this.setDefault(input.provider, id);
     return this.getAccount(id);
+  }
+
+  /// Publish a verified directory migration atomically, without changing any
+  /// other account fields. A stale account reference aborts the whole batch.
+  repointCodexProfiles(moves) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const update = this.db.prepare(`
+        UPDATE accounts SET profile_ref = ?
+        WHERE id = ? AND provider = 'codex' AND profile_ref = ?
+      `);
+      for (const { id, from, to } of moves) {
+        if (update.run(to, id, from).changes !== 1) throw new Error('Codex profile reference changed during migration');
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   setDefault(provider, id) {
@@ -1838,6 +1961,48 @@ export class Store {
     `).run(cutoff, batchSize).changes;
   }
 
+  /// Issue #701: one bounded batch of OTLP metrics or events strictly older
+  /// than the cutoff, walked on the table's observed_at index. Same boundary
+  /// contract as request_usage: rows AT the cutoff and future-stamped rows stay.
+  pruneOtelHistoryBatch(table, { cutoff, batchSize = OTEL_HISTORY_PRUNE_BATCH_SIZE }) {
+    if (table !== 'otel_metrics' && table !== 'otel_events') {
+      throw new Error('OTLP history prune table must be otel_metrics or otel_events');
+    }
+    const cutoffMs = typeof cutoff === 'string' ? Date.parse(cutoff) : NaN;
+    if (!Number.isFinite(cutoffMs) || new Date(cutoffMs).toISOString() !== cutoff) {
+      throw new Error('OTLP history prune cutoff must be a canonical ISO timestamp');
+    }
+    if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > OTEL_HISTORY_PRUNE_BATCH_SIZE) {
+      throw new Error(`OTLP history prune batchSize must be an integer from 1 to ${OTEL_HISTORY_PRUNE_BATCH_SIZE}`);
+    }
+    return this.db.prepare(`
+      DELETE FROM ${table}
+      WHERE id IN (
+        SELECT id
+        FROM ${table} INDEXED BY ${table}_observed
+        WHERE observed_at < ?
+        ORDER BY observed_at, id
+        LIMIT ?
+      )
+    `).run(cutoff, batchSize).changes;
+  }
+
+  /// Issue #701: hand a bounded number of free pages back to the filesystem.
+  /// Returns the number of free pages still waiting, so the caller can keep
+  /// yielding between passes. A no-op (0) on a file not in incremental mode.
+  /// Issue #701: free pages waiting to be reclaimed (0 outside incremental mode).
+  freePageCount() {
+    if (this.db.prepare('PRAGMA auto_vacuum').get().auto_vacuum !== 2) return 0;
+    return this.db.prepare('PRAGMA freelist_count').get().freelist_count;
+  }
+
+  reclaimFreePages(pages = SQLITE_RECLAIM_PAGES_PER_PASS) {
+    if (!Number.isInteger(pages) || pages < 1) throw new Error('reclaim pages must be a positive integer');
+    if (this.db.prepare('PRAGMA auto_vacuum').get().auto_vacuum !== 2) return 0;
+    this.db.exec(`PRAGMA incremental_vacuum(${pages})`);
+    return this.db.prepare('PRAGMA freelist_count').get().freelist_count;
+  }
+
   /// Delete at most one bounded batch of request evidence strictly older than
   /// the retention cutoff. Boundary and future clock-skew rows remain intact.
   pruneRequestUsageBatch({ cutoff, batchSize = REQUEST_USAGE_PRUNE_BATCH_SIZE }) {
@@ -1860,6 +2025,46 @@ export class Store {
     `).run(cutoff, batchSize).changes;
   }
 
+  walAutoCheckpointPages() {
+    return this.db.prepare('PRAGMA wal_autocheckpoint').get().wal_autocheckpoint;
+  }
+
+  setWalAutoCheckpointPages(pages) {
+    if (!Number.isInteger(pages) || pages < 0) throw new Error('WAL autocheckpoint pages must be a nonnegative integer');
+    this.db.exec(`PRAGMA wal_autocheckpoint = ${pages}`);
+  }
+
+  checkpointWal() {
+    this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+  }
+
+  /// Walk receipts newest-id first, keeping at most the newest 50k unexpired
+  /// rows. Carry the cursor/count between batches so both reads and deletes
+  /// are bounded, without building an index over the existing raw-JSON backlog.
+  pruneOtelQuarantineBatch({ cutoff, beforeId = null, retained = 0, batchSize = OTEL_QUARANTINE_PRUNE_BATCH_SIZE }) {
+    const cutoffMs = typeof cutoff === 'string' ? Date.parse(cutoff) : NaN;
+    if (!Number.isFinite(cutoffMs) || new Date(cutoffMs).toISOString() !== cutoff) {
+      throw new Error('OTLP quarantine prune cutoff must be a canonical ISO timestamp');
+    }
+    if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > OTEL_QUARANTINE_PRUNE_BATCH_SIZE) {
+      throw new Error(`OTLP quarantine prune batchSize must be an integer from 1 to ${OTEL_QUARANTINE_PRUNE_BATCH_SIZE}`);
+    }
+    const rows = this.db.prepare(`
+      SELECT id, received_at FROM otel_quarantine
+      ${beforeId == null ? '' : 'WHERE id < ?'}
+      ORDER BY id DESC LIMIT ?
+    `).all(...(beforeId == null ? [batchSize] : [beforeId, batchSize]));
+    const expiredIds = [];
+    for (const row of rows) {
+      if (row.received_at < cutoff || retained >= OTEL_QUARANTINE_MAX_ROWS) expiredIds.push(row.id);
+      else retained += 1;
+    }
+    const deleted = expiredIds.length === 0 ? 0 : this.db.prepare(`
+      DELETE FROM otel_quarantine WHERE id IN (${expiredIds.map(() => '?').join(',')})
+    `).run(...expiredIds).changes;
+    return { deleted, scanned: rows.length, beforeId: rows.at(-1)?.id ?? beforeId, retained };
+  }
+
   /// Issue #174: the newest stored row for one (account, scope) — the
   /// statusline ingest's record-if-newer guard reads this before inserting.
   /// Same ordering contract as latestUsage: newest observed_at wins, insert
@@ -1879,20 +2084,26 @@ export class Store {
   // just by inserting later. Ties (identical observed_at) keep the previous
   // max-id behavior.
   latestUsage() {
-    // Correlated-subquery form so the usage_account_scope_observed covering
-    // index serves each (account, scope)'s newest row directly — the
-    // window-function form full-scanned the table (PR #177 review). Same
-    // contract: newest observed_at wins, id breaks ties.
-    const rows = this.db.prepare(`
-      SELECT u.* FROM usage_snapshots u
-      WHERE u.id = (
-        SELECT u2.id FROM usage_snapshots u2
-        WHERE u2.account_id = u.account_id AND u2.scope = u.scope
-        ORDER BY u2.observed_at DESC, u2.id DESC LIMIT 1
-      )
-      ORDER BY u.account_id, u.scope
-    `).all();
-    return rows.map(usageRow);
+    // Seek past each scope's entire history for the known accounts. Keep the
+    // account equality separate: SQLite's tuple > seek still visits every row
+    // equal to the previous pair before advancing (as does SELECT DISTINCT).
+    const firstScope = this.db.prepare(`
+      SELECT scope FROM usage_snapshots WHERE account_id = ?
+      ORDER BY scope LIMIT 1
+    `);
+    const nextScope = this.db.prepare(`
+      SELECT scope FROM usage_snapshots WHERE account_id = ? AND scope > ?
+      ORDER BY scope LIMIT 1
+    `);
+    const rows = [];
+    for (const account of this.db.prepare('SELECT id FROM accounts ORDER BY id').all()) {
+      let pair = firstScope.get(account.id);
+      while (pair) {
+        rows.push(this.latestUsageRow(account.id, pair.scope));
+        pair = nextScope.get(account.id, pair.scope);
+      }
+    }
+    return rows;
   }
 
   usageHistory({ accountId, scope, since, until, bucket = 'raw' } = {}) {
@@ -4775,17 +4986,22 @@ export class Store {
     const stored = JSON.parse(row?.value_json || '{}');
     const settings = { ...DEFAULT_SETTINGS };
     for (const [key, value] of Object.entries(stored)) {
-      try { validateSetting(key, value); settings[key] = value; }
+      try { validateSetting(key, value); settings[key] = key === 'poolHubUrl' ? normalizePoolHubUrl(value) : value; }
       catch { /* Ignore invalid persisted values and retain the typed default. */ }
     }
     return settings;
   }
 
-  saveSettings(input) {
+  validateSettings(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('settings must be a JSON object');
     for (const [key, value] of Object.entries(input)) validateSetting(key, value);
+  }
+
+  saveSettings(input) {
+    this.validateSettings(input);
     const current = this.getSettings();
     const settings = { ...current, ...input };
+    settings.poolHubUrl = normalizePoolHubUrl(settings.poolHubUrl);
     // Issue #90 change-event provenance. The flag is one-way: it turns true
     // when this write CHANGES the interval or when the app asserts an
     // explicit user selection (autoRefreshIntervalCustomized: true in the
@@ -4878,8 +5094,31 @@ export class Store {
   // key value, raw or hashed, is never stored or logged by the caller.
   clientKeyProfile(keySha256) {
     const row = this.db.prepare('SELECT * FROM client_key_map WHERE key_sha256 = ?').get(String(keySha256 || ''));
-    if (!row) return null;
-    return { profileId: row.profile_id, profileLabel: row.profile_label };
+    if (row) return { profileId: row.profile_id, profileLabel: row.profile_label };
+    const remote = this.db.prepare('SELECT profile_label, machine FROM pool_client_keys WHERE key_sha256 = ?')
+      .get(String(keySha256 || ''));
+    return remote ? { profileLabel: remote.profile_label, machine: remote.machine } : null;
+  }
+
+  // Inputs are validated by the service; repeated adds never reassign or
+  // resurrect an existing hash. Only hashes and attribution reach SQLite.
+  addPoolClientKey({ keySha256, machine, profileSlug = null, profileLabel = null }, createdAt = now()) {
+    this.db.prepare(`
+      INSERT INTO pool_client_keys(key_sha256, machine, profile_slug, profile_label, created_at)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT(key_sha256) DO NOTHING
+    `).run(keySha256, machine, profileSlug, profileLabel, createdAt);
+  }
+
+  revokePoolClientKey(keySha256, revokedAt = now()) {
+    this.db.prepare('UPDATE pool_client_keys SET revoked_at = COALESCE(revoked_at, ?) WHERE key_sha256 = ?')
+      .run(revokedAt, keySha256);
+  }
+
+  poolClientKeys() {
+    return this.db.prepare('SELECT * FROM pool_client_keys ORDER BY machine, profile_slug, key_sha256').all()
+      .map((row) => ({ keySha256: row.key_sha256, machine: row.machine,
+        profileSlug: row.profile_slug, profileLabel: row.profile_label,
+        createdAt: row.created_at, revokedAt: row.revoked_at }));
   }
 
   // Apply one app report as an ATOMIC FULL REPLACEMENT (design §2.1).

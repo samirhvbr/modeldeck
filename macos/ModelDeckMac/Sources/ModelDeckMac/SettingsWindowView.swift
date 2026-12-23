@@ -30,6 +30,7 @@ struct SettingsWindowView: View {
     /// Issue #33: the app's own update check — a strictly separate surface
     /// from CLI updates (never a shared control or wording).
     @ObservedObject var appUpdateModel: AppUpdateModel
+    @ObservedObject var appRollbackModel: AppRollbackModel
     /// Issue #60: the "Check for updates automatically" toggle's model.
     @ObservedObject var appUpdateAutoChecker: AppUpdateAutoChecker
     /// Issue #121: in-app install state + "Install updates automatically".
@@ -74,6 +75,7 @@ struct SettingsWindowView: View {
                 deckModel: deckModel,
                 updateModel: updateModel,
                 appUpdateModel: appUpdateModel,
+                appRollbackModel: appRollbackModel,
                 appUpdateAutoChecker: appUpdateAutoChecker,
                 appUpdateInstallModel: appUpdateInstallModel,
                 daemonSetupModel: daemonSetupModel,
@@ -184,6 +186,7 @@ struct AccountsSettingsPane: View {
                             ForEach(section.accounts) { account in
                                 accountRow(account, in: section)
                             }
+                            ForEach(section.pageCards) { PageCardRosterRow(card: $0) }
                         } header: {
                             AccountsSectionHeader(section: section)
                         }
@@ -285,6 +288,7 @@ struct AccountsSettingsPane: View {
         let activationState = state?.activationState(for: section.provider) ?? .unknown
         AccountRosterRow(
             account: account,
+            showActivation: state?.isManaged(section.provider) == true,
             isBusy: accountsModel.busyAccountID == account.id,
             canEdit: AccountsSettingsModel.canEdit(account),
             isActivating: deckModel.activatingAccountID == account.id,
@@ -297,7 +301,7 @@ struct AccountsSettingsPane: View {
             // selected row keeps issue #61's Complete Activation button when
             // its activation is link-pending. Both run the SAME unchanged
             // machinery (optimistic flip → POST → verify-or-revert).
-            onActivate: deckModel.canActivate
+            onActivate: deckModel.canActivate && state?.isManaged(section.provider) == true
                 && (!account.isDefault || activationState.needsLinkCompletion)
                 ? { Task { await deckModel.activate(activationRow(for: account)) } }
                 : nil,
@@ -328,7 +332,9 @@ struct AccountsSettingsPane: View {
             // Issue #279: nil on a machine without the proxy — no line, no
             // menu item, nothing (the #149/#174 discipline). Every action
             // routes through the confirmation, never straight to the daemon.
-            proxy: proxyPoolModel.presentation(for: account),
+            // Issue #784 review: in remote role the line is session routing
+            // alone, from the same state as the row.
+            proxy: proxyPoolModel.presentation(for: account, role: state?.proxyRole ?? .host),
             onProxyJoin: { proxyConfirmation = ProxyPoolConfirmation(account: account, action: .join) },
             onProxyRoute: { proxyConfirmation = ProxyPoolConfirmation(account: account, action: .route) },
             onProxyUnroute: { proxyConfirmation = ProxyPoolConfirmation(account: account, action: .unroute) },
@@ -345,7 +351,7 @@ struct AccountsSettingsPane: View {
                 routedFailures: ProxyRelogin.routedFailures(for: account, in: state)
             ),
             onProxyFixSignIn: { proxyConfirmation = ProxyPoolConfirmation(account: account, action: .fixSignIn) },
-            onProxyCancelRelogin: { proxyReloginModel.cancel(accountID: account.id) },
+            onProxyCancelRelogin: { proxyReloginModel.cancel(account: account) },
             onDismissReloginOutcome: { proxyReloginModel.dismissOutcome(accountID: account.id) },
             // Issue #280: nil unless the account is seeded (or an attempt
             // is still unanswered) — the button lives and dies with the pill.
@@ -448,6 +454,37 @@ struct AccountsSectionHeader: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// A usage-page card in the roster: its name and whose it is, and no
+/// controls, because ModelDeck holds no sign-in for it.
+struct PageCardRosterRow: View {
+    let card: DeckPageCard
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(card.label)
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text(card.rosterSubtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Text("Read-only")
+                .font(.system(size: 10, weight: .medium))
+                .lineLimit(1)
+                .fixedSize()
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(Capsule().fill(Color.primary.opacity(0.08)))
+        }
+        .padding(.vertical, 4)
+        .help("Usage only, from your usage page. ModelDeck doesn't sign in to this subscription or switch to it.")
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -598,6 +635,7 @@ struct PostActivationNoticeView: View {
 /// menu (both paths). No color dots anywhere.
 struct AccountRosterRow: View {
     let account: DeckAccount
+    var showActivation = true
     let isBusy: Bool
     let canEdit: Bool
     var isActivating: Bool = false
@@ -668,7 +706,7 @@ struct AccountRosterRow: View {
                     HStack(spacing: 6) {
                         Text(account.label)
                             .font(.system(size: 12.5, weight: .semibold))
-                        if account.isDefault {
+                        if showActivation && account.isDefault {
                             ActiveMarkerView(indicator: ActiveIndicator.indicator(for: activationState))
                         }
                         if account.hasDuplicateToken {
@@ -752,7 +790,7 @@ struct AccountRosterRow: View {
                 .opacity(isHovered ? 1 : 0)
                 .help("Edit or remove this subscription (also on right-click)")
                 .accessibilityLabel("Actions for \(account.label)")
-                radio
+                if showActivation { radio }
             }
             if let signInError {
                 Text(signInError)
@@ -1466,6 +1504,8 @@ struct AccountEditSheet: View {
 // MARK: - General pane
 
 struct GeneralSettingsPane: View {
+    @State private var rollbackConfirmation: AppcastItem?
+    @AppStorage(AppUpdateFeedPolicy.betaReleasesKey) private var betaReleases = false
     @ObservedObject var settingsSync: SettingsSyncModel
     @ObservedObject var toolsModel: ToolsStatusModel
     /// Issue #32 item 4: the CLI-row chip is the ACTIVE account's auth state
@@ -1478,6 +1518,7 @@ struct GeneralSettingsPane: View {
     /// Issue #33: app-update check state (GitHub releases feed of the public
     /// repo). Deliberately separate from every CLI update control.
     @ObservedObject var appUpdateModel: AppUpdateModel
+    @ObservedObject var appRollbackModel: AppRollbackModel
     /// Issue #60: the "Check for updates automatically" toggle — periodic
     /// check (every few hours since #241; was daily) of the SAME releases
     /// feed; issue #121 made it the scheduling brain for Sparkle's quiet
@@ -1499,6 +1540,15 @@ struct GeneralSettingsPane: View {
     /// section renders only when `/api/state` reported the `sharedScope`
     /// object — a pre-#204 daemon renders nothing at all (the contract).
     @ObservedObject var sharedScopeModel: SharedScopeModel
+
+    @State private var releaseNotes: String?
+
+    private static let lastCheckFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return formatter
+    }()
 
     @Environment(\.openURL) private var openURL
 
@@ -1527,6 +1577,31 @@ struct GeneralSettingsPane: View {
 
     var body: some View {
         Form {
+            Section("Switching") {
+                ForEach([DeckProvider.claude, .codex], id: \.self) { provider in
+                    VStack(alignment: .leading, spacing: 3) {
+                        let state = statusModel.deckState
+                        let reason = state?.managementDisabledReason(for: provider)
+                        Toggle("Manage account switching for \(provider.displayName)", isOn: Binding(
+                            get: { provider == .claude ? settingsSync.settings.claudeManaged == true : settingsSync.settings.codexManaged == true },
+                            set: { enabled in
+                                Task {
+                                    await settingsSync.setProviderManaged(provider, enabled: enabled)
+                                    await statusModel.refresh()
+                                }
+                            }
+                        ))
+                        .disabled(!settingsSync.isLoaded || settingsSync.isSaving || state?.managed == nil || reason != nil)
+                        Text(reason ?? (state?.managed == nil
+                            ? "Update the background service to change this setting."
+                            : provider == .claude
+                                ? "Moves ~/.claude; verify the sign-in afterwards."
+                                : "With switching on, ~/.codex follows your selection."))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
             Section("Refresh") {
                 Toggle("Refresh usage automatically", isOn: binding(
                     get: { $0.autoRefreshEnabled },
@@ -1617,8 +1692,8 @@ struct GeneralSettingsPane: View {
                     get: { $0.deckLayout },
                     set: { model, value in await model.setLayout(value) }
                 )) {
-                    Text("Two columns").tag(DeckLayout.twoColumn)
-                    Text("Single column").tag(DeckLayout.singleColumn)
+                    Text(DeckLayout.twoColumn.menuLabel).tag(DeckLayout.twoColumn)
+                    Text(DeckLayout.singleColumn.menuLabel).tag(DeckLayout.singleColumn)
                 }
                 Picker("Default sort", selection: binding(
                     get: { $0.deckSortOrder },
@@ -1633,12 +1708,17 @@ struct GeneralSettingsPane: View {
                 // identities: it's the management surface.
                 Toggle("Show subscription emails", isOn: $deckModel.showAccountEmails)
                     .help("Show each subscription's identity (email) under its name in the popover. Off by default; applies to both providers. The Subscriptions pane always shows identities.")
-                // Tim directive 2026-08-02: the model window (e.g. Fable
-                // weekly) is the quota he plans around; the 5-hour burst
-                // limit kept stealing the headline. Off by default —
-                // today's lowest-window behavior stays until chosen.
-                Toggle("Lead with the model window (e.g. Fable)", isOn: $deckModel.preferModelWindowHeadline)
-                    .help("Claude cards headline the model-specific weekly window (like Fable) instead of whichever window is lowest. The 5-hour and all-model windows stay visible when a card is expanded, and sorting follows the displayed window. Cards without a model window are unaffected.")
+                // Issue #746 (Tim, 2026-10-08): which window Claude cards
+                // lead with, replacing the 2026-08-02 model-window switch.
+                // Opus 5.5 draws from the all-models weekly, so the choice is
+                // a window class; any Claude card can override it from its
+                // context menu. "Lowest window" is the original rule.
+                Picker("Claude cards lead with", selection: $deckModel.leadWindow) {
+                    ForEach(DeckLeadWindow.allCases, id: \.self) { choice in
+                        Text(choice.title).tag(choice)
+                    }
+                }
+                .help("Which usage window a Claude card's collapsed line shows. \"Lowest window\" follows whichever non-spend window has the least left. A chosen window the card does not report falls back to the lowest window. Right-click any Claude card → Lead With to pick a different window for just that card. Every window stays visible when a card is expanded, and sorting follows the displayed window.")
             }
 
             // Issue #319 (Tim, 2026-08-08): the Hide/Show system — a master
@@ -2018,22 +2098,13 @@ struct GeneralSettingsPane: View {
                     Text(appUpdateModel.currentVersion ?? "Unknown (development build)")
                         .foregroundStyle(.secondary)
                 }
-                HStack {
-                    Button("Check for App Updates") {
-                        Task { await appUpdateModel.check() }
-                    }
-                    .disabled(appUpdateModel.isChecking)
-                    .help(appUpdateInstallModel.canInstall
-                        ? "Check the ModelDeck releases feed on GitHub. Installing is a separate, explicit step."
-                        : "Check the ModelDeck releases feed on GitHub. Nothing installs automatically.")
-                    if appUpdateModel.isChecking {
-                        ProgressView().controlSize(.small)
-                    }
-                }
-                appUpdateStatusLine
-                installStatusLine
+                Text("Last checked: " + (appUpdateAutoChecker.lastCheckAt.map {
+                    Self.lastCheckFormatter.string(from: $0)
+                } ?? "Never"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 // Issue #60: automatic checks reuse the exact same feed and
-                // model as the manual button above — the only difference is
+                // model as the manual button below — the only difference is
                 // who initiates. App-local preference (like Launch at
                 // Login); the daemon never stores it.
                 Toggle("Check for updates automatically", isOn: Binding(
@@ -2071,6 +2142,73 @@ struct GeneralSettingsPane: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                Toggle("Beta Releases", isOn: $betaReleases)
+                    .help("Opt in to preview builds that may be unstable.")
+                HStack {
+                    Button("Check for App Updates") {
+                        // Issue #675: explicitCheck(), like the gear menu and
+                        // the context menu since #170 — plain check() no-ops
+                        // when the 4-hourly background check is already in
+                        // flight, which silently dropped this click. The
+                        // dialog it returns is unused here: the inline status
+                        // line below is this surface's feedback.
+                        Task { _ = await appUpdateModel.explicitCheck() }
+                    }
+                    .disabled(appUpdateModel.isChecking)
+                    .help(appUpdateInstallModel.canInstall
+                        ? "Check the ModelDeck releases feed on GitHub. Installing is a separate, explicit step."
+                        : "Check the ModelDeck releases feed on GitHub. Nothing installs automatically.")
+                    if appUpdateModel.isChecking {
+                        ProgressView().controlSize(.small)
+                    }
+                    Button("Release Notes") {
+                        switch AppReleaseNotes.resolve(
+                            currentVersion: appUpdateModel.currentVersion,
+                            latestRelease: appUpdateModel.latestKnownRelease
+                        ) {
+                        case .inApp(_, let body): releaseNotes = body
+                        case .web(let url): openURL(url)
+                        }
+                    }
+                    if case .updateAvailable = appUpdateModel.phase,
+                       appUpdateModel.canInstallUpdates, !appUpdateInstallModel.isBusy {
+                        Button("Update Now") { appUpdateInstallModel.updateNow() }
+                            .help("Downloads, verifies, and installs the update, then relaunches ModelDeck.")
+                    }
+                    if let target = appRollbackModel.target {
+                        Button("Rollback to \(target.shortVersionString)") { rollbackConfirmation = target }
+                            .disabled(appRollbackModel.isBusy)
+                    }
+                    Button("Get Previous Builds") {
+                        openURL(URL(string: "https://github.com/timharris707/modeldeck/releases")!)
+                    }
+                }
+                .task { await appRollbackModel.refreshTarget() }
+                .sheet(isPresented: Binding(
+                    get: { rollbackConfirmation != nil },
+                    set: { if !$0 { rollbackConfirmation = nil } }
+                )) {
+                    if let target = rollbackConfirmation {
+                        VStack(alignment: .leading, spacing: 16) {
+                            Text("Rollback to \(target.shortVersionString)?").font(.headline)
+                            Text("ModelDeck will download this version, replace the app, and restart. Your settings and data are kept. Version \(appUpdateModel.currentVersion ?? "you are leaving") will not be offered again until you choose Check for App Updates.")
+                            HStack {
+                                Spacer()
+                                Button("Cancel") { rollbackConfirmation = nil }
+                                    .keyboardShortcut(.cancelAction)
+                                Button("Rollback and Restart") {
+                                    rollbackConfirmation = nil
+                                    Task { await appRollbackModel.rollback(to: target) }
+                                }
+                            }
+                        }
+                        .padding(24)
+                        .frame(width: 420)
+                    }
+                }
+                rollbackStatusLine
+                appUpdateStatusLine
+                installStatusLine
             }
 
             if let error = settingsSync.lastError {
@@ -2081,6 +2219,30 @@ struct GeneralSettingsPane: View {
             }
         }
         .formStyle(.grouped)
+        .sheet(isPresented: Binding(
+            get: { releaseNotes != nil },
+            set: { if !$0 { releaseNotes = nil } }
+        )) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("ModelDeck \(appUpdateModel.currentVersion ?? "")")
+                    .font(.headline)
+                ScrollView {
+                    Text(AppUpdateDialogView.attributedNotes(releaseNotes ?? ""))
+                        .font(.callout)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 220)
+                HStack {
+                    Spacer()
+                    Button("Done") { releaseNotes = nil }
+                        .keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(16)
+            .frame(width: 360, alignment: .leading)
+        }
         // Issue #204: nothing is sent to the daemon until this sheet's
         // explicit confirm — the toggle itself never mutates anything.
         .sheet(isPresented: Binding(
@@ -2180,6 +2342,35 @@ struct GeneralSettingsPane: View {
         .accessibilityLabel("Dismiss shared-scope result")
     }
 
+    // Issue #706: rollback uses the same compact feedback as app installs.
+    @ViewBuilder private var rollbackStatusLine: some View {
+        switch appRollbackModel.phase {
+        case .idle: EmptyView()
+        case .failed(let message):
+            Text(message).font(.caption).foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+        default:
+            HStack(spacing: 8) {
+                if case .downloading(let fraction) = appRollbackModel.phase {
+                    ProgressView(value: fraction).frame(width: 80)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+                Text(rollbackStatusText).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var rollbackStatusText: String {
+        switch appRollbackModel.phase {
+        case .downloading: "Downloading previous version…"
+        case .verifying: "Verifying previous version…"
+        case .swapping: "Replacing ModelDeck…"
+        case .relaunching: "Restarting ModelDeck…"
+        case .idle, .failed: ""
+        }
+    }
+
     /// Outcome line under "Check for App Updates". Issue #121 (Tim
     /// directive 2026-07-22): in Sparkle-configured builds the primary
     /// action is "Update Now" (download → verify → install → relaunch) with
@@ -2206,14 +2397,7 @@ struct GeneralSettingsPane: View {
                     Text("Version \(release.version) is available.")
                         .font(.caption)
                         .foregroundStyle(.orange)
-                    if appUpdateModel.canInstallUpdates {
-                        Button("Update Now") { appUpdateInstallModel.updateNow() }
-                            .controlSize(.small)
-                            .help("Downloads, verifies, and installs the update, then relaunches ModelDeck.")
-                        Button("Release Notes") { openURL(release.url) }
-                            .controlSize(.small)
-                            .help("Opens the GitHub release page.")
-                    } else {
+                    if !appUpdateModel.canInstallUpdates {
                         Button("View Release") { openURL(release.url) }
                             .controlSize(.small)
                             .help("Opens the GitHub release page — download and install from there.")

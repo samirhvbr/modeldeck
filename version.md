@@ -1,7 +1,7 @@
 # Version — samirhvbr fork of ModelDeck
 
-**Current version:** `0.1.3`
-**Upstream:** `1.1.9` — timharris707/modeldeck @ `cc537d4` (`main`, 1 commit past `v1.1.9`)
+**Current version:** `0.1.4`
+**Upstream:** `1.1.30` — timharris707/modeldeck @ `632b9a0` (`main`, 1 commit past `v1.1.30`)
 
 The **first semver in this file is ours**, and that is not cosmetic: the hooks,
 `release.sh` and `fleet.sh` all read the first semver
@@ -15,9 +15,10 @@ publishes to no registry, so no package manager needs a derived
 from the two lines above and it is never the first semver in this file.
 
 **The upstream's own version fields are theirs and are not edited here** — the
-`VERSION` file and the `version` field in `package.json` both still read
-`1.1.9`. Editing them conflicts on every sync, which is the one thing the two
-forks that versioned themselves before this rule got right from the start.
+`VERSION` file and the `version` field in `package.json` both carry the
+upstream's own number. Editing them conflicts on every sync, which is the one
+thing the two forks that versioned themselves before this rule got right from
+the start.
 
 **A sync is a delivery.** Pulling from `upstream` changes what this fork is, so
 it bumps the version above and its entry names the upstream point we moved to —
@@ -37,6 +38,16 @@ frozen historical record; upstream release notes live on
 [their GitHub Releases](https://github.com/timharris707/modeldeck/releases). Our
 history is kept here instead of in a second changelog file, because two
 changelogs drift and this one decides what a version means.
+
+## 0.1.4 — 2026-12-23
+
+Synced to the upstream's `1.1.30` (`632b9a0`), 20 commits after `cc537d4`. It
+merged clean. The tree differs from the upstream only in `.claude/`,
+`.continue/`, `docs/repodocs.md` and this file.
+
+The two places that said the upstream's version files read `1.1.9` now say that
+they carry the upstream's own number, so the next sync does not make them wrong
+again.
 
 ## 0.1.0 — 2026-09-08
 
